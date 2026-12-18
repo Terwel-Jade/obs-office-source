@@ -1348,11 +1348,11 @@ void OfficeSource::register_source()
 	obs_source_info info = {};
 	info.id = kSourceId;
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	// AUDIO + COMPOSITE: embedded slide media plays through private child
-	// media sources whose audio is mixed in audio_render.
+	// COMPOSITE: embedded slide media plays through private child media
+	// sources whose audio is mixed in audio_render. (OBS rejects a source
+	// type that sets both AUDIO and COMPOSITE.)
 	// INTERACTION: right-click > Interact gives mouse wheel and arrow keys.
-	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_COMPOSITE |
-			    OBS_SOURCE_INTERACTION;
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_COMPOSITE | OBS_SOURCE_INTERACTION;
 	info.audio_render = [](void *data, uint64_t *ts_out, struct obs_source_audio_mix *audio_output,
 			       uint32_t mixers, size_t channels, size_t sample_rate) {
 		return static_cast<OfficeSource *>(data)->audio_render(ts_out, audio_output, mixers, channels,
