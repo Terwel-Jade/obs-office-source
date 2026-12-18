@@ -100,4 +100,85 @@ Placement place_centered(uint32_t tex_w, uint32_t tex_h, uint32_t canvas_w, uint
 	return p;
 }
 
+StripLayout make_strip(const std::vector<PageSizePt> &pages, uint32_t canvas_w, double zoom)
+{
+	StripLayout s;
+	if (pages.empty() || canvas_w == 0 || zoom <= 0)
+		return s;
+
+	s.page_w = (uint32_t)std::clamp(std::lround(canvas_w * zoom), 1L, 32768L);
+	s.gap = (uint32_t)std::lround(s.page_w * 0.02);
+	int64_t y = 0;
+	for (const PageSizePt &p : pages) {
+		const double aspect = (p.width > 0 && p.height > 0) ? p.height / p.width : 1.0;
+		const uint32_t h = (uint32_t)std::max(1L, std::lround(s.page_w * aspect));
+		s.tops.push_back(y);
+		s.heights.push_back(h);
+		y += (int64_t)h + s.gap;
+	}
+	s.total_h = y - s.gap;
+	return s;
+}
+
+int64_t strip_max_scroll(const StripLayout &s, uint32_t canvas_h)
+{
+	return std::max<int64_t>(0, s.total_h - (int64_t)canvas_h);
+}
+
+int strip_page_at(const StripLayout &s, int64_t y)
+{
+	if (s.tops.empty())
+		return -1;
+	const auto it = std::upper_bound(s.tops.begin(), s.tops.end(), y);
+	return std::clamp((int)(it - s.tops.begin()) - 1, 0, (int)s.tops.size() - 1);
+}
+
+TileRect strip_tile_rect(const StripLayout &s, uint32_t canvas_w, int page, int row)
+{
+	TileRect r;
+	if (page < 0 || page >= (int)s.heights.size() || row < 0)
+		return r;
+	const uint64_t y = (uint64_t)row * kTileHeight;
+	if (y >= s.heights[page])
+		return r;
+	r.width = std::min(s.page_w, canvas_w);
+	r.x = (s.page_w - r.width) / 2;
+	r.y = (uint32_t)y;
+	r.height = (uint32_t)std::min<uint64_t>(kTileHeight, s.heights[page] - y);
+	return r;
+}
+
+std::vector<TileDraw> strip_visible_tiles(const StripLayout &s, uint32_t canvas_w, uint32_t canvas_h,
+					  int64_t scroll_px)
+{
+	std::vector<TileDraw> out;
+	if (s.tops.empty() || canvas_w == 0 || canvas_h == 0)
+		return out;
+
+	const uint32_t tile_w = std::min(s.page_w, canvas_w);
+	const float dst_x = s.page_w < canvas_w ? (float)(canvas_w - s.page_w) / 2.0f : 0.0f;
+	const int64_t ch = canvas_h;
+	const int64_t th_max = kTileHeight;
+
+	for (int i = strip_page_at(s, std::max<int64_t>(0, scroll_px)); i < (int)s.tops.size(); ++i) {
+		const int64_t top = s.tops[i] - scroll_px;
+		const int64_t h = s.heights[i];
+		if (top >= ch)
+			break;
+		if (top + h <= 0)
+			continue;
+		for (int64_t r = top < 0 ? -top / th_max : 0; r * th_max < h; ++r) {
+			const int64_t ty = top + r * th_max;
+			if (ty >= ch)
+				break;
+			const int64_t y0 = std::max<int64_t>(0, ty);
+			const int64_t y1 = std::min<int64_t>(ch, ty + std::min(th_max, h - r * th_max));
+			if (y1 <= y0)
+				continue;
+			out.push_back({i, (int)r, dst_x, (float)y0, (uint32_t)(y0 - ty), tile_w, (uint32_t)(y1 - y0)});
+		}
+	}
+	return out;
+}
+
 } // namespace oos

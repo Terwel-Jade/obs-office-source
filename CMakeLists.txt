@@ -7,7 +7,14 @@ project(${_name} VERSION ${_version})
 # The dock and the "Office app missing" popups need both of these.
 option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" ON)
 option(ENABLE_QT "Use Qt functionality" ON)
-option(ENABLE_PDFIUM "Build the PDFium-based PDF backend (needs third_party/pdfium)" OFF)
+# shortcut: off on macOS until libpdfium.dylib is bundled into the .plugin (P5); a linked but unbundled dylib would stop the plugin loading.
+if(WIN32)
+  set(_pdfium_default ON)
+else()
+  set(_pdfium_default OFF)
+endif()
+option(ENABLE_PDFIUM "Build the PDFium-based PDF backend (downloads PDFium pinned in buildspec.json)" ${_pdfium_default})
+option(OOS_BUILD_TESTS "Build layout-test, the self-check for the scroll layout maths" OFF)
 
 if(OS_LINUX)
   message(FATAL_ERROR "obs-office-source supports Windows and macOS only.")
@@ -65,7 +72,11 @@ target_sources(
 if(OS_WINDOWS)
   target_sources(
     ${CMAKE_PROJECT_NAME}
-    PRIVATE src/document/office-win/office-com-document.cpp src/document/office-win/office-com-document.hpp
+    PRIVATE
+      src/document/office-win/com-helpers.cpp
+      src/document/office-win/com-helpers.hpp
+      src/document/office-win/office-com-document.cpp
+      src/document/office-win/office-com-document.hpp
   )
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ole32 oleaut32 uuid)
 elseif(OS_MACOS)
@@ -83,15 +94,69 @@ elseif(OS_MACOS)
   )
 endif()
 
-# --- PDF backend (phase P1) -------------------------------------------------
+# --- PDF backend ----------------------------------------------------------------
+# Prebuilt, BSD-licensed PDFium from bblanchon/pdfium-binaries. Version, file and
+# SHA-256 are pinned in buildspec.json; set PDFIUM_ROOT to use a local copy instead.
 if(ENABLE_PDFIUM)
-  set(PDFIUM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pdfium" CACHE PATH "Prebuilt PDFium root")
-  find_path(PDFIUM_INCLUDE_DIR fpdfview.h PATHS "${PDFIUM_ROOT}/include" REQUIRED NO_DEFAULT_PATH)
-  find_library(PDFIUM_LIBRARY NAMES pdfium pdfium.dll PATHS "${PDFIUM_ROOT}/lib" REQUIRED NO_DEFAULT_PATH)
+  set(PDFIUM_ROOT "" CACHE PATH "Local prebuilt PDFium (include/, lib/, bin/); empty = download")
+  if(NOT PDFIUM_ROOT)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/buildspec.json" _spec)
+    string(JSON _pdfium GET "${_spec}" dependencies pdfium)
+    string(JSON _pdfium_version GET "${_pdfium}" version)
+    string(JSON _pdfium_url GET "${_pdfium}" baseUrl)
+    if(OS_WINDOWS)
+      set(_pdfium_platform windows-x64)
+    else()
+      set(_pdfium_platform macos)
+    endif()
+    string(JSON _pdfium_file GET "${_pdfium}" files ${_pdfium_platform})
+    string(JSON _pdfium_hash GET "${_pdfium}" hashes ${_pdfium_platform})
+    string(REPLACE "/" "-" _pdfium_dir "pdfium-${_pdfium_version}-${_pdfium_platform}")
+    set(_pdfium_root "${CMAKE_CURRENT_SOURCE_DIR}/.deps/${_pdfium_dir}")
+
+    if(NOT EXISTS "${_pdfium_root}/include/fpdfview.h")
+      set(_pdfium_archive "${CMAKE_CURRENT_SOURCE_DIR}/.deps/${_pdfium_dir}.tgz")
+      message(STATUS "Downloading PDFium ${_pdfium_version} (${_pdfium_file})")
+      file(
+        DOWNLOAD "${_pdfium_url}/${_pdfium_version}/${_pdfium_file}" "${_pdfium_archive}"
+        EXPECTED_HASH SHA256=${_pdfium_hash}
+        STATUS _pdfium_status
+      )
+      list(GET _pdfium_status 0 _pdfium_error)
+      if(_pdfium_error)
+        file(REMOVE "${_pdfium_archive}")
+        message(FATAL_ERROR "PDFium download failed: ${_pdfium_status}")
+      endif()
+      file(ARCHIVE_EXTRACT INPUT "${_pdfium_archive}" DESTINATION "${_pdfium_root}")
+    endif()
+    set(PDFIUM_ROOT_USED "${_pdfium_root}")
+  else()
+    set(PDFIUM_ROOT_USED "${PDFIUM_ROOT}")
+  endif()
+
+  find_path(PDFIUM_INCLUDE_DIR fpdfview.h PATHS "${PDFIUM_ROOT_USED}/include" REQUIRED NO_DEFAULT_PATH NO_CACHE)
+  find_library(PDFIUM_LIBRARY NAMES pdfium pdfium.dll PATHS "${PDFIUM_ROOT_USED}/lib" REQUIRED NO_DEFAULT_PATH NO_CACHE)
   target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/document/pdf/pdfium-document.cpp src/document/pdf/pdfium-document.hpp)
   target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${PDFIUM_INCLUDE_DIR}")
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "${PDFIUM_LIBRARY}")
   target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE HAVE_PDFIUM=1)
+
+  if(OS_WINDOWS)
+    # pdfium.dll sits next to the plugin DLL; OBS searches the plugin's own folder.
+    set(_pdfium_dll "${PDFIUM_ROOT_USED}/bin/pdfium.dll")
+    install(FILES "${_pdfium_dll}" DESTINATION "${CMAKE_PROJECT_NAME}/bin/64bit")
+    add_custom_command(
+      TARGET ${CMAKE_PROJECT_NAME}
+      POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_pdfium_dll}" "$<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>"
+      VERBATIM
+    )
+  endif()
+endif()
+
+if(OOS_BUILD_TESTS)
+  add_executable(layout-test tests/layout-test.cpp src/render/layout.cpp)
+  target_include_directories(layout-test PRIVATE src)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

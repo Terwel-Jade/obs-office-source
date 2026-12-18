@@ -42,6 +42,11 @@ public:
 	virtual bool page_size(int index, double &width_pt, double &height_pt) const = 0;
 	// Render one page scaled to exactly width x height pixels.
 	virtual bool render_page(int index, uint32_t width, uint32_t height, PageImage &out) = 0;
+	// Render only the part (x, y, w, h) of the page as it would look scaled to
+	// page_w x page_h. Used by scroll mode's tiles. The default renders the
+	// whole page and crops; backends that can clip natively override it.
+	virtual bool render_region(int index, uint32_t page_w, uint32_t page_h, uint32_t x, uint32_t y, uint32_t w,
+				   uint32_t h, PageImage &out);
 
 	virtual DocKind kind() const = 0;
 	// Name of the Office app the backend drives ("PowerPoint", ...), or nullptr.

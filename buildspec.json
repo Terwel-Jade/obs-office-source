@@ -29,6 +29,19 @@
             "debugSymbols": {
                 "windows-x64": "11b7be92cf66a273299b8f3515c07a5cfb61614b59a4e67f7fc5ecba5e2bdf21"
             }
+        },
+        "pdfium": {
+            "version": "chromium/8206",
+            "baseUrl": "https://github.com/bblanchon/pdfium-binaries/releases/download",
+            "label": "Pre-Built PDFium",
+            "files": {
+                "macos": "pdfium-mac-univ.tgz",
+                "windows-x64": "pdfium-win-x64.tgz"
+            },
+            "hashes": {
+                "macos": "e10ba3e47c70dbd9d16f087d132568d543d3bc8bf243136e66aa853323318bbf",
+                "windows-x64": "6b24b1d1247e2471ef90042546ec8500bffc3d6948b03c367bc148e87dd45489"
+            }
         }
     },
     "platformConfig": {

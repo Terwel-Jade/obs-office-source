@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <filesystem>
 
 #if defined(_WIN32)
@@ -45,6 +46,22 @@ const char *app_for_kind(DocKind kind)
 	default:
 		return nullptr;
 	}
+}
+
+bool Document::render_region(int index, uint32_t page_w, uint32_t page_h, uint32_t x, uint32_t y, uint32_t w,
+			     uint32_t h, PageImage &out)
+{
+	if (w == 0 || h == 0 || x + w > page_w || y + h > page_h)
+		return false;
+	PageImage full;
+	if (!render_page(index, page_w, page_h, full) || full.width != page_w || full.height != page_h)
+		return false;
+	out.width = w;
+	out.height = h;
+	out.bgra.resize((size_t)w * h * 4);
+	for (uint32_t row = 0; row < h; ++row)
+		std::memcpy(&out.bgra[(size_t)row * w * 4], &full.bgra[((size_t)(y + row) * page_w + x) * 4], (size_t)w * 4);
+	return true;
 }
 
 std::unique_ptr<Document> create_document(const std::string &path)

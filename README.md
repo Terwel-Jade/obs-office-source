@@ -7,34 +7,36 @@ window capture), with hotkeys, a control dock and plugin-side transitions.
 Windows and macOS only. Office files are rendered by the installed Microsoft
 Office apps (COM on Windows, Apple events on macOS). PDFs use a bundled PDFium.
 
-## Status: scaffold (phase P0)
+## Status: Office + PDF rendering on Windows (phase P2)
 
 What works in this build:
 
-- The **Office / PDF Document** source type: file picker, width/height,
-  render mode (paged/scroll), sizing (fit/stretch/full/fill), transition
-  (cut/fade/fade-to-black) with duration in ms, "apply to all slides", and
-  previous/next/reload buttons.
+- **PowerPoint, Word and Excel files render for real on Windows.** The
+  installed Office app opens a private temp copy of the file read-only,
+  hidden, with macros disabled, and exports a PDF to `%TEMP%\obs-office-source`.
+  PDFium then draws those pages. The original file is never opened for
+  writing, and a PowerPoint the user already has open is never closed.
+- **PDF files** render through the bundled PDFium (downloaded and checked by
+  SHA-256 during configure, shipped as `pdfium.dll` next to the plugin).
+- The **Office / PDF Document** source: file picker, width/height, render
+  mode, sizing (fit/stretch/full/fill), transition (cut/fade/fade-to-black)
+  with duration in ms, "apply to all slides", previous/next/reload.
 - Hotkeys per source: next, previous, first, last (Settings > Hotkeys).
-- Worker thread that opens documents and renders pages into a cache; the
-  graphics thread uploads them as textures and composites transitions.
 - **Document Control** dock (Docks menu) with current + next previews and
-  navigation. It works even when the source is not on Program/Preview.
-- Popup when the needed Office app is not installed (checked through the
-  app's COM registration on Windows, its bundle id on macOS).
+  navigation, working even when the source is not on Program/Preview.
+- Popup when the needed Office app is not installed.
 - Auto-reload when the file changes on disk (debounced).
-- PDF backend via PDFium, built when `-DENABLE_PDFIUM=ON`.
 
-Until the Office backends land, Office files show **numbered placeholder
-pages** so the whole pipeline can be tested.
+Not yet: embedded video/audio (static export only), scroll mode (renders as
+paged), password prompt (encrypted files show a message), macOS Office backend.
 
 ## Roadmap
 
 | Phase | Scope |
 |---|---|
-| P0 | Scaffold, source type, render pipeline, dock (this build) |
-| P1 | PDF via PDFium (browser-like scroll + zoom), PDFium download in buildspec |
-| P2 | Windows Office backend (COM, read-only open, offscreen page export) |
+| P0 | Scaffold, source type, render pipeline, dock (done) |
+| P1 | PDF via PDFium: paged rendering done; browser-like scroll + zoom next |
+| P2 | Windows Office backend via COM + PDF export (this build) |
 | P3 | Embedded video/audio, per-slide transitions UI in the dock |
 | P4 | Native file watchers, light text/format overlays, own-password prompt |
 | P5 | macOS Office backend (ScriptingBridge) |
@@ -46,26 +48,22 @@ bypass services. Files are never written to.
 ## Building on Windows
 
 Needs Visual Studio 2022 or 2026 (Desktop development with C++, Windows SDK
-10.0.22621), CMake 3.28+ (Visual Studio ships one) and Git. Run the commands
-below from a Developer PowerShell for Visual Studio. Check with:
+10.0.22621), CMake 3.28+ and Git. Check with:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\check-toolchain.ps1
 ```
 
-Then, from this folder, with Visual Studio 2022:
+Then, from this folder in a **Developer PowerShell for VS** (so cmake is on PATH):
 
 ```powershell
-cmake --preset windows-x64
-cmake --build --preset windows-x64
-```
-
-or with Visual Studio 2026 (this preset silences warning C4244 in OBS's own
-sources, which the newer compiler flags):
-
-```powershell
+# Visual Studio 2026 (v18):
 cmake --preset windows-x64-vs2026
 cmake --build --preset windows-x64-vs2026
+
+# Visual Studio 2022 (v17), also what CI uses:
+cmake --preset windows-x64
+cmake --build --preset windows-x64
 ```
 
 The first configure downloads the OBS sources and prebuilt dependencies
@@ -75,7 +73,7 @@ a while. The plugin ends up in `build_x64\RelWithDebInfo\obs-office-source.dll`.
 To test, copy into your OBS install (or use `cmake --install build_x64 --prefix <dir>`):
 
 ```
-C:\ProgramData\obs-studio\plugins\obs-office-source\bin\64bit\obs-office-source.dll
+C:\ProgramData\obs-studio\plugins\obs-office-source\bin\64bit\obs-office-source.dll  (+ pdfium.dll)
 C:\ProgramData\obs-studio\plugins\obs-office-source\data\  (contents of .\data)
 ```
 

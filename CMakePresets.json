@@ -70,6 +70,9 @@
       "warnings": {
         "dev": true,
         "deprecated": true
+      },
+      "cacheVariables": {
+        "ENABLE_PDFIUM": true
       }
     },
     {
