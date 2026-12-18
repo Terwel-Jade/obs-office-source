@@ -75,10 +75,12 @@ if(OS_WINDOWS)
     PRIVATE
       src/document/office-win/com-helpers.cpp
       src/document/office-win/com-helpers.hpp
+      src/document/office-win/image-sequence-document.cpp
+      src/document/office-win/image-sequence-document.hpp
       src/document/office-win/office-com-document.cpp
       src/document/office-win/office-com-document.hpp
   )
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ole32 oleaut32 uuid)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ole32 oleaut32 uuid windowscodecs)
 elseif(OS_MACOS)
   target_sources(
     ${CMAKE_PROJECT_NAME}

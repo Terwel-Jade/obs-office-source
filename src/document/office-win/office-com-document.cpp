@@ -1,5 +1,6 @@
 #include "document/office-win/office-com-document.hpp"
 #include "document/office-win/com-helpers.hpp"
+#include "document/office-win/image-sequence-document.hpp"
 
 #ifdef HAVE_PDFIUM
 #include "document/pdf/pdfium-document.hpp"
@@ -11,7 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cwctype>
+#include <cwchar>
 #include <filesystem>
+#include <vector>
 #include <fstream>
 
 namespace oos {
@@ -121,7 +124,88 @@ void quit_if_ours(IDispatch *app, const wchar_t *collection)
 		call(app, L"Quit");
 }
 
-Result export_powerpoint(const std::wstring &src, const std::wstring &password, const std::wstring &pdf)
+// Filled when PowerPoint cannot write a PDF but can export slide pictures.
+struct SlideImages {
+	std::vector<std::wstring> files; // in slide order
+	std::wstring folder;
+	double w_pt = 0, h_pt = 0;
+};
+
+// Trailing number of "Slide12.PNG" (the base name is localised: "Dia12", "Folie12"...).
+long trailing_number(const std::wstring &name)
+{
+	size_t end = name.find_last_of(L'.');
+	if (end == std::wstring::npos)
+		end = name.size();
+	size_t start = end;
+	while (start > 0 && iswdigit(name[start - 1]))
+		--start;
+	return start < end ? std::wcstol(name.substr(start, end - start).c_str(), nullptr, 10) : 0;
+}
+
+// Fallback: Presentation.Export writes one PNG per slide into a folder.
+Result export_slide_images(IDispatch *pres, SlideImages &images)
+{
+	Result r;
+	Disp setup = get_object(pres, L"PageSetup", &r);
+	Var w, h;
+	if (setup) {
+		get(setup.get(), L"SlideWidth", w);
+		get(setup.get(), L"SlideHeight", h);
+	}
+	double w_pt = 0, h_pt = 0;
+	{
+		VARIANT tmp;
+		VariantInit(&tmp);
+		if (SUCCEEDED(VariantChangeType(&tmp, const_cast<VARIANT *>(&w.ref()), 0, VT_R8)))
+			w_pt = tmp.dblVal;
+		VariantClear(&tmp);
+		if (SUCCEEDED(VariantChangeType(&tmp, const_cast<VARIANT *>(&h.ref()), 0, VT_R8)))
+			h_pt = tmp.dblVal;
+		VariantClear(&tmp);
+	}
+	if (w_pt <= 0 || h_pt <= 0) {
+		w_pt = 960;
+		h_pt = 540;
+	}
+
+	// 2560 px wide covers a 1440p canvas at full sharpness.
+	const long px_w = 2560;
+	const long px_h = (long)(px_w * h_pt / w_pt + 0.5);
+	const std::wstring folder = make_temp_path(L"slides", L"");
+	CreateDirectoryW(folder.c_str(), nullptr);
+
+	NamedArgs args;
+	args.emplace_back(L"Path", Var::str(folder));
+	args.emplace_back(L"FilterName", Var::str(L"PNG"));
+	args.emplace_back(L"ScaleWidth", Var::i4(px_w));
+	args.emplace_back(L"ScaleHeight", Var::i4(px_h));
+	r = call(pres, L"Export", std::move(args));
+
+	std::vector<std::pair<long, std::wstring>> found;
+	WIN32_FIND_DATAW fd;
+	HANDLE hf = FindFirstFileW((folder + L"\\*.png").c_str(), &fd);
+	if (hf != INVALID_HANDLE_VALUE) {
+		do {
+			found.emplace_back(trailing_number(fd.cFileName), folder + L"\\" + fd.cFileName);
+		} while (FindNextFileW(hf, &fd));
+		FindClose(hf);
+	}
+	std::sort(found.begin(), found.end());
+	for (auto &f : found)
+		images.files.push_back(std::move(f.second));
+	images.folder = folder;
+	images.w_pt = w_pt;
+	images.h_pt = h_pt;
+	if (r.ok() && images.files.empty()) {
+		r.hr = E_FAIL;
+		r.error = L"PowerPoint exported no slide images";
+	}
+	return r;
+}
+
+Result export_powerpoint(const std::wstring &src, const std::wstring &password, const std::wstring &pdf,
+			 SlideImages &images)
 {
 	Result r;
 	Disp app = create_app(DocKind::Presentation, r);
@@ -153,6 +237,13 @@ Result export_powerpoint(const std::wstring &src, const std::wstring &password, 
 		args.emplace_back(L"FileName", Var::str(pdf));
 		args.emplace_back(L"FileFormat", Var::i4(ppSaveAsPDF));
 		r = call(pres_v.dispatch(), L"SaveAs", std::move(args));
+		if (!r.ok()) {
+			// Some decks cannot become a PDF (e.g. a font that may not be
+			// embedded) but still export as pictures.
+			obs_log(LOG_WARNING, "PowerPoint PDF export failed (%s); exporting slide images instead",
+				r.message().c_str());
+			r = export_slide_images(pres_v.dispatch(), images);
+		}
 		call(pres_v.dispatch(), L"Close");
 	}
 	quit_if_ours(app.get(), L"Presentations");
@@ -296,9 +387,10 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	const ULONGLONG t0 = GetTickCount64();
 
 	Result res;
+	SlideImages slide_images;
 	switch (kind_) {
 	case DocKind::Presentation:
-		res = export_powerpoint(open_path, pw, pdf);
+		res = export_powerpoint(open_path, pw, pdf, slide_images);
 		break;
 	case DocKind::WordDocument:
 		res = export_word(open_path, pw, pdf);
@@ -314,6 +406,28 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	if (copied) {
 		SetFileAttributesW(copy.c_str(), FILE_ATTRIBUTE_NORMAL);
 		DeleteFileW(copy.c_str());
+	}
+
+	if (res.ok() && !slide_images.files.empty()) {
+		DeleteFileW(pdf.c_str());
+		obs_log(LOG_INFO, "Exported %d slide images in %llu ms", (int)slide_images.files.size(),
+			(unsigned long long)(GetTickCount64() - t0));
+		pdf_ = std::make_unique<ImageSequenceDocument>(kind_, std::move(slide_images.files), slide_images.w_pt,
+							       slide_images.h_pt, slide_images.folder);
+		OpenResult ir = pdf_->open(path, std::string());
+		if (!ir.ok) {
+			pdf_.reset();
+			r.error = ir.error;
+			return r;
+		}
+		r.ok = true;
+		return r;
+	}
+	if (!slide_images.folder.empty()) {
+		// Fallback failed too: clean up whatever it wrote.
+		for (const auto &f : slide_images.files)
+			DeleteFileW(f.c_str());
+		RemoveDirectoryW(slide_images.folder.c_str());
 	}
 
 	if (!res.ok() || GetFileAttributesW(pdf.c_str()) == INVALID_FILE_ATTRIBUTES) {
