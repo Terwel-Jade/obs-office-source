@@ -28,8 +28,8 @@ public:
 	int page_count() const override;
 	bool page_size(int index, double &width_pt, double &height_pt) const override;
 	bool render_page(int index, uint32_t width, uint32_t height, PageImage &out) override;
-	bool render_region(int index, uint32_t page_w, uint32_t page_h, uint32_t x, uint32_t y, uint32_t w,
-			   uint32_t h, PageImage &out) override;
+	bool render_region(int index, uint32_t page_w, uint32_t page_h, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+			   PageImage &out) override;
 	DocKind kind() const override { return kind_; }
 	const char *required_app() const override { return app_for_kind(kind_); }
 

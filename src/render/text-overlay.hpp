@@ -21,7 +21,7 @@ struct TextOverlay {
 	bool bold = false;
 	bool italic = false;
 	bool underline = false;
-	uint32_t color = 0xFFFFFFFF;    // 0xAARRGGBB
+	uint32_t color = 0xFFFFFFFF; // 0xAARRGGBB
 	bool background = false;
 	uint32_t bg_color = 0xB0000000; // 0xAARRGGBB
 	double x = 0.05, y = 0.85;      // top-left, fraction of the canvas

@@ -48,10 +48,10 @@ struct PageSizePt {
 };
 
 struct StripLayout {
-	uint32_t page_w = 0;            // width of every page, pixels
-	uint32_t gap = 0;               // space between pages, pixels
-	std::vector<uint32_t> heights;  // per page, pixels
-	std::vector<int64_t> tops;      // y of each page's top edge
+	uint32_t page_w = 0;           // width of every page, pixels
+	uint32_t gap = 0;              // space between pages, pixels
+	std::vector<uint32_t> heights; // per page, pixels
+	std::vector<int64_t> tops;     // y of each page's top edge
 	int64_t total_h = 0;
 };
 

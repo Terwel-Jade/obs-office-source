@@ -34,7 +34,7 @@ private:
 	void run_polling(const std::string &path, int debounce_ms);
 #ifdef _WIN32
 	bool run_native(const std::string &path, int debounce_ms); // false: use polling
-	void *stop_event_ = nullptr;                                // HANDLE
+	void *stop_event_ = nullptr;                               // HANDLE
 #endif
 
 	Callback callback_;

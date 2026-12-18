@@ -17,9 +17,9 @@ struct TransitionSpec {
 };
 
 struct TransitionFrame {
-	bool active = false;        // false: draw only the current page
+	bool active = false;         // false: draw only the current page
 	bool black_backdrop = false; // fill the canvas black first
-	float prev_opacity = 0.0f;  // 0 = don't draw the previous page
+	float prev_opacity = 0.0f;   // 0 = don't draw the previous page
 	float cur_opacity = 1.0f;
 };
 

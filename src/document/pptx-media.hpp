@@ -10,7 +10,7 @@
 namespace oos {
 
 struct SlideMedia {
-	std::string file; // UTF-8 path of the extracted (or linked) media file
+	std::string file;  // UTF-8 path of the extracted (or linked) media file
 	bool video = true; // false: audio only (the icon stays as drawn on the slide)
 	bool loop = false; // PowerPoint "Loop until stopped"
 	// Position and size as fractions of the slide (0..1).
@@ -32,8 +32,8 @@ struct PptxMedia {
 // exported_pages: how many pages the Office export produced, used to tell
 // whether hidden slides were included. Media is extracted into out_dir
 // (created if needed; reused when already complete).
-bool extract_pptx_media(const std::string &pptx_path, const std::string &out_dir, int exported_pages,
-			PptxMedia &out, std::string &error);
+bool extract_pptx_media(const std::string &pptx_path, const std::string &out_dir, int exported_pages, PptxMedia &out,
+			std::string &error);
 
 // Folder under the system temp directory for a given file version.
 std::string media_cache_dir(const std::string &pptx_path);

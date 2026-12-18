@@ -126,9 +126,9 @@ private:
 	TransitionSpec transition_for(int index);
 	void emit_slide_changed();
 	void free_textures();
-	void do_render_overlays(); // worker
+	void do_render_overlays();       // worker
 	void do_render_thumb(int index); // worker
-	void tick_overlays();      // graphics
+	void tick_overlays();            // graphics
 	void draw_overlays(int index, uint32_t cw, uint32_t ch);
 	void free_overlay_textures();
 
@@ -143,9 +143,9 @@ private:
 		std::vector<MediaItem> items;
 	};
 	std::shared_ptr<MediaSet> media_snapshot() const;
-	void load_media(const std::string &path, int page_count, uint64_t doc_gen); // worker
-	void clear_media(); // worker / destructor
-	void sync_media(int page, bool restart); // any thread
+	void load_media(const std::string &path, int page_count, uint64_t doc_gen);  // worker
+	void clear_media();                                                          // worker / destructor
+	void sync_media(int page, bool restart);                                     // any thread
 	void render_media(uint32_t tex_w, uint32_t tex_h, uint32_t cw, uint32_t ch); // graphics
 
 	mutable std::mutex media_mutex_;
@@ -159,14 +159,14 @@ private:
 	// Settings
 	mutable std::mutex settings_mutex_;
 	std::string path_;
-	std::string password_;       // user's own password for path_, memory only
+	std::string password_; // user's own password for path_, memory only
 	RenderMode render_mode_ = RenderMode::Auto;
 	SizingMode sizing_ = SizingMode::Fit;
 	TransitionSpec default_transition_;
 	std::map<int, TransitionSpec> slide_transitions_; // per-slide overrides
 	std::vector<TextOverlay> overlays_;
-	std::string overlays_key_;              // detects changes
-	std::atomic<uint64_t> overlay_gen_{0}; // bumps when overlays or canvas size change
+	std::string overlays_key_;                 // detects changes
+	std::atomic<uint64_t> overlay_gen_{0};     // bumps when overlays or canvas size change
 	std::atomic<bool> overlays_hidden_{false}; // live toggle (hotkey/dock), not saved
 	std::atomic<uint32_t> canvas_w_{1920};
 	std::atomic<uint32_t> canvas_h_{1080};
@@ -180,7 +180,7 @@ private:
 	// Scroll mode
 	std::atomic<bool> effective_scroll_{false}; // render mode resolved for this document
 	std::atomic<int> zoom_percent_{100};
-	std::atomic<int64_t> scroll_target_{0};      // where scrolling is heading, strip pixels
+	std::atomic<int64_t> scroll_target_{0}; // where scrolling is heading, strip pixels
 	std::mutex strip_mutex_;
 	std::shared_ptr<const StripLayout> strip_; // current layout (null in paged mode)
 	std::atomic<uint64_t> strip_gen_{0};
@@ -206,7 +206,7 @@ private:
 	};
 	std::mutex cache_mutex_;
 	std::map<int, CachedPage> cache_;
-	std::map<int, PageImage> thumbs_; // under cache_mutex_, cleared on (re)open
+	std::map<int, PageImage> thumbs_;  // under cache_mutex_, cleared on (re)open
 	std::atomic<uint64_t> doc_gen_{0}; // bumps on every (re)open
 	std::atomic<bool> opening_{false}; // keep the old page on screen while reloading
 	struct OverlayImage {
