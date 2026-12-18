@@ -2,6 +2,7 @@
 
 #include "office-source.hpp"
 #include "source-registry.hpp"
+#include "ui/overlay-dialog.hpp"
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
@@ -116,6 +117,14 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 	mediaLayout->addWidget(mediaRestartButton_);
 	mediaRow_->setVisible(false);
 
+	// Light text overlays.
+	overlaysButton_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.Overlays")));
+	overlaysToggle_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.OverlaysHide")));
+	overlaysToggle_->setCheckable(true);
+	auto *overlayRow = new QHBoxLayout;
+	overlayRow->addWidget(overlaysButton_, 1);
+	overlayRow->addWidget(overlaysToggle_);
+
 	auto *layout = new QVBoxLayout(this);
 	layout->addWidget(sourceCombo_);
 	layout->addLayout(previews, 1);
@@ -123,6 +132,20 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 	layout->addWidget(scrollRow_);
 	layout->addWidget(transitionRow_);
 	layout->addWidget(mediaRow_);
+	layout->addLayout(overlayRow);
+
+	connect(overlaysButton_, &QPushButton::clicked, this, [this]() {
+		obs_source_t *s = selectedSource();
+		if (office_source_from(s)) {
+			auto *dlg = new OverlayDialog(s, window());
+			dlg->show();
+		}
+		obs_source_release(s);
+	});
+	connect(overlaysToggle_, &QPushButton::clicked, this, [this]() {
+		withSource([](OfficeSource *os) { os->toggle_overlays(); });
+		refreshPreviews();
+	});
 
 	connect(slideTransitionCombo_, &QComboBox::currentIndexChanged, this, [this](int) { applySlideTransition(); });
 	connect(slideTransitionMs_, &QSpinBox::editingFinished, this, [this]() { applySlideTransition(); });
@@ -313,6 +336,9 @@ void ControlDock::refreshPreviews()
 	const bool ok = os != nullptr;
 	for (QPushButton *b : {firstButton_, prevButton_, nextButton_, lastButton_})
 		b->setEnabled(ok && os->page_count() > 0);
+	overlaysButton_->setEnabled(ok);
+	overlaysToggle_->setEnabled(ok);
+	overlaysToggle_->setChecked(ok && os->overlays_hidden());
 	scrollRow_->setVisible(ok && os->scroll_mode());
 	if (ok)
 		zoomLabel_->setText(QString("%1%").arg(os->zoom_percent()));

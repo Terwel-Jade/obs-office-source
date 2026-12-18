@@ -13,9 +13,10 @@ namespace oos {
 // and then stayed unchanged for debounce_ms, so a save that writes the file
 // in several steps triggers one reload.
 //
-// Scaffold version: checks size + mtime every 250 ms. TODO(P4): switch to
-// ReadDirectoryChangesW (Windows) / FSEvents (macOS) and keep this check as
-// the fallback for network drives.
+// Windows: native change notifications (ReadDirectoryChangesW on the
+// file's folder), so saves are seen at once with no polling. Elsewhere, or
+// when the folder can't be watched (some network drives), it falls back to
+// checking size + mtime every 250 ms. TODO(P5): FSEvents on macOS.
 class FileWatcher {
 public:
 	using Callback = std::function<void()>;
@@ -30,6 +31,11 @@ public:
 
 private:
 	void run(std::string path, int debounce_ms);
+	void run_polling(const std::string &path, int debounce_ms);
+#ifdef _WIN32
+	bool run_native(const std::string &path, int debounce_ms); // false: use polling
+	void *stop_event_ = nullptr;                                // HANDLE
+#endif
 
 	Callback callback_;
 	std::thread thread_;

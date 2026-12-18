@@ -609,7 +609,7 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 
 	if (!res.ok() || !file_exists(pdf)) {
 		DeleteFileW(pdf.c_str());
-		if (mentions_password(res) || (password.empty() && is_encrypted_ooxml(src)))
+		if (mentions_password(res) || is_encrypted_ooxml(src)) // missing or wrong password
 			r.needs_password = true;
 		r.error = std::string("Microsoft ") + app_for_kind(kind_) + " could not open the file: " + res.message();
 		obs_log(LOG_WARNING, "%s", r.error.c_str());

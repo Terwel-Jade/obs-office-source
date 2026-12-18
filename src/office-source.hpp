@@ -11,6 +11,7 @@
 #include "document/document.hpp"
 #include "document/pptx-media.hpp"
 #include "render/layout.hpp"
+#include "render/text-overlay.hpp"
 #include "render/transition.hpp"
 #include "util/file-watcher.hpp"
 
@@ -50,6 +51,9 @@ public:
 	void last() { go_to(page_count_.load() - 1); }
 	void go_to(int index);
 	void reload();
+	// Retry opening the current file with the user's own password. Kept in
+	// memory only (for auto-reload), never saved to the scene collection.
+	void open_with_password(const std::string &password);
 
 	// Scroll mode (any thread). Ignored in paged mode.
 	void scroll_by(int64_t pixels);
@@ -80,6 +84,12 @@ public:
 	TransitionSpec default_transition() const;
 	bool supports_transitions() const { return doc_supports_transitions_.load(); }
 
+	// Light text overlays (stored in the source settings, never in the file).
+	std::vector<TextOverlay> overlays() const;
+	void set_overlays(const std::vector<TextOverlay> &overlays);
+	void toggle_overlays() { overlays_hidden_ = !overlays_hidden_.load(); }
+	bool overlays_hidden() const { return overlays_hidden_.load(); }
+
 	// Embedded media (paged .pptx). Video is drawn over the slide picture
 	// at the shape's position; audio is mixed into this source's audio.
 	int media_count(int page) const;
@@ -91,7 +101,7 @@ public:
 
 private:
 	struct Job {
-		enum class Type { Open, Relayout, Render, RenderTile, Quit } type;
+		enum class Type { Open, Relayout, Render, RenderTile, Overlays, Quit } type;
 		int index = 0; // page
 		int row = 0;   // tile row (RenderTile)
 		uint64_t strip_gen = 0;
@@ -110,6 +120,10 @@ private:
 	TransitionSpec transition_for(int index);
 	void emit_slide_changed();
 	void free_textures();
+	void do_render_overlays(); // worker
+	void tick_overlays();      // graphics
+	void draw_overlays(int index, uint32_t cw, uint32_t ch);
+	void free_overlay_textures();
 
 	// Media (worker creates/destroys children; others take snapshots).
 	struct MediaItem {
@@ -138,10 +152,15 @@ private:
 	// Settings
 	mutable std::mutex settings_mutex_;
 	std::string path_;
+	std::string password_;       // user's own password for path_, memory only
 	RenderMode render_mode_ = RenderMode::Auto;
 	SizingMode sizing_ = SizingMode::Fit;
 	TransitionSpec default_transition_;
 	std::map<int, TransitionSpec> slide_transitions_; // per-slide overrides
+	std::vector<TextOverlay> overlays_;
+	std::string overlays_key_;              // detects changes
+	std::atomic<uint64_t> overlay_gen_{0}; // bumps when overlays or canvas size change
+	std::atomic<bool> overlays_hidden_{false}; // live toggle (hotkey/dock), not saved
 	std::atomic<uint32_t> canvas_w_{1920};
 	std::atomic<uint32_t> canvas_h_{1080};
 	std::atomic<uint64_t> layout_gen_{0}; // bumps when size/mode change
@@ -182,6 +201,12 @@ private:
 	std::map<int, CachedPage> cache_;
 	std::atomic<uint64_t> doc_gen_{0}; // bumps on every (re)open
 	std::atomic<bool> opening_{false}; // keep the old page on screen while reloading
+	struct OverlayImage {
+		TextOverlay overlay;
+		PageImage image;
+	};
+	std::vector<OverlayImage> overlay_images_; // under cache_mutex_
+	uint64_t overlay_images_gen_ = 0;          // under cache_mutex_
 
 	// Graphics thread state
 	gs_texture_t *cur_tex_ = nullptr;
@@ -193,7 +218,12 @@ private:
 	double scroll_pos_ = 0.0; // eased towards scroll_target_
 	std::shared_ptr<const StripLayout> shown_strip_;
 	std::map<std::pair<int, int>, gs_texture_t *> tile_tex_;
-	int last_signalled_page_ = -1;
+	struct OverlayTexture {
+		TextOverlay overlay;
+		gs_texture_t *tex = nullptr;
+	};
+	std::vector<OverlayTexture> overlay_tex_;
+	uint64_t shown_overlay_gen_ = 0;
 
 	FileWatcher watcher_;
 };

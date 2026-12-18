@@ -1,6 +1,7 @@
 #include "office-source.hpp"
 
 #include "ui/office-check.hpp"
+#include "source-registry.hpp"
 
 #include <plugin-support.h>
 #include <graphics/graphics.h>
@@ -120,6 +121,13 @@ OfficeSource::OfficeSource(obs_data_t *settings, obs_source_t *source) : source_
 		ph, "void media_restart()",
 		[](void *d, calldata_t *) { static_cast<OfficeSource *>(d)->media_restart_current(); }, this);
 	obs_hotkey_register_source(
+		source_, "OfficeSource.ToggleOverlays", obs_module_text("Hotkey.ToggleOverlays"),
+		[](void *d, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->toggle_overlays();
+		},
+		this);
+	obs_hotkey_register_source(
 		source_, "OfficeSource.MediaPlayPause", obs_module_text("Hotkey.MediaPlayPause"),
 		[](void *d, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
 			if (pressed)
@@ -175,6 +183,7 @@ OfficeSource::~OfficeSource()
 	clear_media();
 	free_textures();
 	free_tiles();
+	free_overlay_textures();
 }
 
 void OfficeSource::free_textures()
@@ -203,10 +212,14 @@ void OfficeSource::update(obs_data_t *settings)
 
 	bool path_changed = false;
 	bool layout_changed = false;
+	bool overlays_changed = false;
 	{
 		std::lock_guard<std::mutex> lock(settings_mutex_);
 		path_changed = path != path_;
 		path_ = path;
+		if (path_changed) {
+			password_.clear();
+		}
 
 		RenderMode rm = render_mode_from_string(obs_data_get_string(settings, "render_mode"));
 		SizingMode sm = sizing_mode_from_string(obs_data_get_string(settings, "sizing"));
@@ -220,6 +233,25 @@ void OfficeSource::update(obs_data_t *settings)
 
 		default_transition_.type = transition_from_string(obs_data_get_string(settings, "transition"));
 		default_transition_.duration_ms = (uint32_t)std::max<long long>(0, obs_data_get_int(settings, "transition_ms"));
+
+		overlays_ = overlays_from_settings(settings);
+		{
+			obs_data_array_t *oa = obs_data_get_array(settings, "overlays");
+			std::string key;
+			const size_t on = obs_data_array_count(oa);
+			for (size_t i = 0; i < on; ++i) {
+				obs_data_t *d = obs_data_array_item(oa, i);
+				if (const char *j = obs_data_get_json(d))
+					key += j;
+				obs_data_release(d);
+			}
+			obs_data_array_release(oa);
+			key += "|" + std::to_string(cw) + "x" + std::to_string(ch);
+			if (key != overlays_key_) {
+				overlays_key_ = key;
+				overlays_changed = true;
+			}
+		}
 
 		slide_transitions_.clear();
 		obs_data_array_t *arr = obs_data_get_array(settings, "slide_transitions");
@@ -237,6 +269,10 @@ void OfficeSource::update(obs_data_t *settings)
 
 	canvas_w_ = cw;
 	canvas_h_ = ch;
+	if (overlays_changed) {
+		++overlay_gen_;
+		post({Job::Type::Overlays});
+	}
 
 	if (path_changed) {
 		target_index_ = 0;
@@ -432,6 +468,15 @@ void OfficeSource::reload()
 	post({Job::Type::Open});
 }
 
+void OfficeSource::open_with_password(const std::string &password)
+{
+	{
+		std::lock_guard<std::mutex> lock(settings_mutex_);
+		password_ = password;
+	}
+	post({Job::Type::Open});
+}
+
 void OfficeSource::emit_slide_changed()
 {
 	calldata_t cd;
@@ -473,7 +518,7 @@ void OfficeSource::post(Job job)
 			if (job.type == Job::Type::RenderTile && j.index == job.index && j.row == job.row &&
 			    j.strip_gen == job.strip_gen)
 				return;
-			if (job.type == Job::Type::Relayout)
+			if (job.type == Job::Type::Relayout || job.type == Job::Type::Overlays)
 				return;
 		}
 		if (job.type == Job::Type::Quit)
@@ -525,6 +570,9 @@ void OfficeSource::worker_loop()
 		case Job::Type::RenderTile:
 			do_render_tile(job);
 			break;
+		case Job::Type::Overlays:
+			do_render_overlays();
+			break;
 		default:
 			do_render(job.index);
 			break;
@@ -574,13 +622,31 @@ void OfficeSource::do_open()
 		return;
 	}
 
-	OpenResult res = doc_->open(path, std::string());
+	std::string password;
+	{
+		std::lock_guard<std::mutex> lock(settings_mutex_);
+		password = password_;
+	}
+	OpenResult res = doc_->open(path, password);
 	if (!res.ok) {
 		if (res.app_missing) {
 			show_missing_app_popup(app_for_kind(kind) ? app_for_kind(kind) : "Office", path);
 		} else if (res.needs_password) {
-			// TODO(P4): ask for the user's own password and retry open().
-			show_open_error_popup(path, obs_module_text("Error.PasswordNotYet"));
+			// Ask for the user's own password, then open() again with it.
+			const bool wrong = !password.empty();
+			{
+				std::lock_guard<std::mutex> lock(settings_mutex_);
+				password_.clear();
+			}
+			obs_weak_source_t *weak = obs_source_get_weak_source(source_);
+			request_password(path, wrong, [weak, path](bool ok, const std::string &pw) {
+				obs_source_t *src = obs_weak_source_get_source(weak);
+				obs_weak_source_release(weak);
+				OfficeSource *self = office_source_from(src);
+				if (ok && self && self->file_path() == path)
+					self->open_with_password(pw);
+				obs_source_release(src);
+			});
 		} else if (!res.not_implemented) {
 			show_open_error_popup(path, res.error);
 		}
@@ -749,6 +815,7 @@ void OfficeSource::do_render(int index)
 
 void OfficeSource::tick(float seconds)
 {
+	tick_overlays();
 	if (effective_scroll_.load() || shown_strip_) {
 		if (cur_tex_ || prev_tex_) {
 			free_textures();
@@ -846,6 +913,7 @@ void OfficeSource::render()
 {
 	if (shown_strip_) {
 		render_scroll();
+		draw_overlays(target_index_.load(), canvas_w_.load(), canvas_h_.load());
 		return;
 	}
 	if (!cur_tex_ && !prev_tex_)
@@ -869,6 +937,95 @@ void OfficeSource::render()
 			render_media(gs_texture_get_width(cur_tex_), gs_texture_get_height(cur_tex_), cw, ch);
 	}
 
+	gs_blend_state_pop();
+	draw_overlays(shown_index_, cw, ch);
+}
+
+// ---------------------------------------------------------------------------
+// Text overlays
+
+std::vector<TextOverlay> OfficeSource::overlays() const
+{
+	std::lock_guard<std::mutex> lock(settings_mutex_);
+	return overlays_;
+}
+
+void OfficeSource::set_overlays(const std::vector<TextOverlay> &overlays)
+{
+	obs_data_t *settings = obs_source_get_settings(source_);
+	overlays_to_settings(settings, overlays);
+	obs_source_update(source_, settings); // -> update() -> Overlays job
+	obs_data_release(settings);
+}
+
+void OfficeSource::do_render_overlays()
+{
+	const uint64_t gen = overlay_gen_.load();
+	std::vector<TextOverlay> list = overlays();
+	const uint32_t ch = canvas_h_.load();
+
+	std::vector<OverlayImage> images;
+	for (const TextOverlay &o : list) {
+		OverlayImage oi;
+		oi.overlay = o;
+		if (o.visible && !o.text.empty() && !rasterize_overlay(o, ch, oi.image))
+			continue;
+		images.push_back(std::move(oi));
+	}
+	std::lock_guard<std::mutex> lock(cache_mutex_);
+	overlay_images_ = std::move(images);
+	overlay_images_gen_ = gen;
+}
+
+void OfficeSource::free_overlay_textures()
+{
+	if (overlay_tex_.empty())
+		return;
+	obs_enter_graphics();
+	for (auto &t : overlay_tex_)
+		gs_texture_destroy(t.tex);
+	obs_leave_graphics();
+	overlay_tex_.clear();
+}
+
+void OfficeSource::tick_overlays()
+{
+	std::lock_guard<std::mutex> lock(cache_mutex_);
+	if (overlay_images_gen_ == shown_overlay_gen_)
+		return;
+	free_overlay_textures();
+	obs_enter_graphics();
+	for (const OverlayImage &oi : overlay_images_) {
+		OverlayTexture t;
+		t.overlay = oi.overlay;
+		if (!oi.image.empty()) {
+			const uint8_t *data = oi.image.bgra.data();
+			t.tex = gs_texture_create(oi.image.width, oi.image.height, GS_BGRA, 1, &data, 0);
+		}
+		overlay_tex_.push_back(t);
+	}
+	obs_leave_graphics();
+	shown_overlay_gen_ = overlay_images_gen_;
+}
+
+void OfficeSource::draw_overlays(int index, uint32_t cw, uint32_t ch)
+{
+	if (overlay_tex_.empty() || overlays_hidden_.load())
+		return;
+	gs_effect_t *fx = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *image = gs_effect_get_param_by_name(fx, "image");
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA); // premultiplied
+	for (const OverlayTexture &t : overlay_tex_) {
+		if (!t.tex || !t.overlay.shows_on(index))
+			continue;
+		gs_effect_set_texture(image, t.tex);
+		gs_matrix_push();
+		gs_matrix_translate3f((float)std::round(t.overlay.x * cw), (float)std::round(t.overlay.y * ch), 0.0f);
+		while (gs_effect_loop(fx, "Draw"))
+			gs_draw_sprite(t.tex, 0, 0, 0);
+		gs_matrix_pop();
+	}
 	gs_blend_state_pop();
 }
 

@@ -64,6 +64,8 @@ private:
 	QLabel *mediaLabel_;
 	QPushButton *mediaPlayPauseButton_;
 	QPushButton *mediaRestartButton_;
+	QPushButton *overlaysButton_;
+	QPushButton *overlaysToggle_;
 	int shownSlide_ = -1;
 	bool updatingSlideControls_ = false;
 	QTimer *timer_;

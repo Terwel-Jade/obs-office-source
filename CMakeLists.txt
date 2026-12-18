@@ -58,6 +58,8 @@ target_sources(
     src/render/layout.hpp
     src/render/transition.cpp
     src/render/transition.hpp
+    src/render/text-overlay.cpp
+    src/render/text-overlay.hpp
     src/document/document.hpp
     src/document/document-factory.cpp
     src/document/placeholder-document.cpp
@@ -72,6 +74,8 @@ target_sources(
     src/ui/control-dock.hpp
     src/ui/office-check.cpp
     src/ui/office-check.hpp
+    src/ui/overlay-dialog.cpp
+    src/ui/overlay-dialog.hpp
 )
 
 # --- Platform Office backends -------------------------------------------------

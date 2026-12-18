@@ -4,6 +4,8 @@
 #include <obs-frontend-api.h>
 
 #include <QApplication>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QString>
@@ -49,6 +51,21 @@ void show_open_error_popup(const std::string &file_path, const std::string &mess
 		QString body = QString::fromUtf8(obs_module_text("Popup.OpenError.Body"))
 				       .arg(QString::fromStdString(file_path), QString::fromStdString(message));
 		QMessageBox::warning(parent, title, body);
+	});
+}
+
+void request_password(const std::string &file_path, bool wrong_password,
+		      std::function<void(bool ok, const std::string &password)> done)
+{
+	run_on_ui_thread([file_path, wrong_password, done]() {
+		auto *parent = static_cast<QWidget *>(obs_frontend_get_main_window());
+		const QString title = QString::fromUtf8(obs_module_text("Popup.Password.Title"));
+		QString body = QString::fromUtf8(obs_module_text(wrong_password ? "Popup.Password.Wrong"
+										 : "Popup.Password.Body"))
+				       .arg(QString::fromStdString(file_path));
+		bool ok = false;
+		const QString pw = QInputDialog::getText(parent, title, body, QLineEdit::Password, QString(), &ok);
+		done(ok && !pw.isEmpty(), ok ? pw.toStdString() : std::string());
 	});
 }
 

@@ -47,8 +47,19 @@ What works in this build:
   Fade to black and the duration for the current slide; "Default" follows the
   source setting. Stored in the OBS source settings, never in the file.
 
-Not yet: password prompt (encrypted files show a message), macOS Office
-backend, media in legacy .ppt files.
+- **Password-protected files**: OBS asks for the file's own password (masked)
+  and opens it with standard Office/PDFium decryption. The password stays in
+  memory only (for auto-reload) and is never saved. No cracking or bypass.
+- **Instant reload**: on Windows the file's folder is watched with native
+  change notifications, so a save in Office reloads the source within about a
+  second. Network folders that can't be watched fall back to a quick check.
+- **Text overlays** (dock > Text overlays...): light text boxes drawn over
+  the document, with font, size, bold/italic/underline, text colour, optional
+  background box, position, and "all pages" or one page. Saved with the scene
+  collection only, never in the file. "Hide overlays" in the dock or the
+  Show/hide hotkey toggles them live.
+
+Not yet: macOS Office backend, media in legacy .ppt files.
 
 ## Roadmap
 
@@ -57,8 +68,8 @@ backend, media in legacy .ppt files.
 | P0 | Scaffold, source type, render pipeline, dock (done) |
 | P1 | PDF via PDFium, paged + browser-like scroll and zoom (done) |
 | P2 | Windows Office backend via COM + PDF export, picture fallback, cache (done) |
-| P3 | Embedded video/audio, per-slide transitions UI in the dock (built, testing) |
-| P4 | Native file watchers, light text/format overlays, own-password prompt |
+| P3 | Embedded video/audio with its own mixer channel, per-slide transitions in the dock (done) |
+| P4 | Native file watchers, light text/format overlays, own-password prompt (built, testing) |
 | P5 | macOS Office backend (ScriptingBridge) |
 
 Password-protected files: the plugin asks for **your own** password and
