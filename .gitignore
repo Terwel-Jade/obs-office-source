@@ -4,6 +4,7 @@
 # Except for default project files
 !/.github
 !/build-aux
+!/installer
 !/scripts
 !/tests
 !/third_party
