@@ -1,0 +1,38 @@
+// Draws a page texture with an opacity. Output is premultiplied, so blend
+// with ONE / INVSRCALPHA.
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float opacity = 1.0;
+
+sampler_state textureSampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = vert_in.uv;
+	return vert_out;
+}
+
+float4 PSFade(VertInOut vert_in) : TARGET
+{
+	return image.Sample(textureSampler, vert_in.uv) * opacity;
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSFade(vert_in);
+	}
+}

@@ -1,0 +1,62 @@
+// Document backends: one implementation per format/platform.
+// A Document lives on the source's worker thread only (COM needs that on
+// Windows), so implementations do not need to be thread safe.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace oos {
+
+enum class DocKind { Presentation, WordDocument, Spreadsheet, Pdf, Unknown };
+
+// Tightly packed BGRA (premultiplied, opaque pages have alpha 255).
+struct PageImage {
+	uint32_t width = 0;
+	uint32_t height = 0;
+	std::vector<uint8_t> bgra;
+	bool empty() const { return width == 0 || height == 0 || bgra.empty(); }
+};
+
+struct OpenResult {
+	bool ok = false;
+	bool needs_password = false;  // file is encrypted; ask the user for their own password
+	bool app_missing = false;     // required Office app is not installed
+	bool not_implemented = false; // backend not built yet (scaffold phase)
+	std::string error;
+};
+
+class Document {
+public:
+	virtual ~Document() = default;
+
+	// password is empty unless the user typed it in the password prompt.
+	// The original file is never modified by any backend.
+	virtual OpenResult open(const std::string &path, const std::string &password) = 0;
+	virtual void close() = 0;
+
+	virtual int page_count() const = 0;
+	// Native page size in points (1/72 inch).
+	virtual bool page_size(int index, double &width_pt, double &height_pt) const = 0;
+	// Render one page scaled to exactly width x height pixels.
+	virtual bool render_page(int index, uint32_t width, uint32_t height, PageImage &out) = 0;
+
+	virtual DocKind kind() const = 0;
+	// Name of the Office app the backend drives ("PowerPoint", ...), or nullptr.
+	virtual const char *required_app() const { return nullptr; }
+	// PDF pages never get transitions (by design).
+	bool supports_transitions() const { return kind() != DocKind::Pdf; }
+};
+
+DocKind kind_from_path(const std::string &path);
+const char *app_for_kind(DocKind kind);
+
+// Picks the backend for the file type on this platform.
+std::unique_ptr<Document> create_document(const std::string &path);
+// Used when the real backend is missing or not implemented yet, so the
+// render pipeline can still be tested end to end.
+std::unique_ptr<Document> create_placeholder_document(DocKind kind, const std::string &reason);
+
+} // namespace oos

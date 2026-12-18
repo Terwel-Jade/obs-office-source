@@ -1,0 +1,641 @@
+#include "office-source.hpp"
+
+#include "ui/office-check.hpp"
+
+#include <plugin-support.h>
+#include <graphics/graphics.h>
+#include <graphics/vec4.h>
+#include <util/bmem.h>
+
+#include <algorithm>
+#include <cstdlib>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <objbase.h>
+#endif
+
+namespace oos {
+
+// ---------------------------------------------------------------------------
+// Effects
+
+// Created lazily on the graphics thread; destroyed when the frontend exits.
+static gs_effect_t *g_fade_effect = nullptr;
+static bool g_effect_tried = false;
+
+static gs_effect_t *fade_effect()
+{
+	if (!g_effect_tried) {
+		g_effect_tried = true;
+		char *path = obs_module_file("effects/page-fade.effect");
+		if (path) {
+			g_fade_effect = gs_effect_create_from_file(path, nullptr);
+			bfree(path);
+		}
+		if (!g_fade_effect)
+			obs_log(LOG_WARNING, "Could not load page-fade.effect; transitions will cut");
+	}
+	return g_fade_effect;
+}
+
+void unload_effects()
+{
+	obs_enter_graphics();
+	gs_effect_destroy(g_fade_effect);
+	g_fade_effect = nullptr;
+	g_effect_tried = true; // don't recreate during shutdown
+	obs_leave_graphics();
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+
+OfficeSource::OfficeSource(obs_data_t *settings, obs_source_t *source) : source_(source)
+{
+	signal_handler_t *sh = obs_source_get_signal_handler(source_);
+	signal_handler_add(sh, "void slide_changed(ptr source, int index, int count)");
+
+	proc_handler_t *ph = obs_source_get_proc_handler(source_);
+	proc_handler_add(
+		ph, "void next()", [](void *d, calldata_t *) { static_cast<OfficeSource *>(d)->next(); }, this);
+	proc_handler_add(
+		ph, "void prev()", [](void *d, calldata_t *) { static_cast<OfficeSource *>(d)->prev(); }, this);
+	proc_handler_add(
+		ph, "void go_to(in int index)",
+		[](void *d, calldata_t *cd) {
+			static_cast<OfficeSource *>(d)->go_to((int)calldata_int(cd, "index"));
+		},
+		this);
+	proc_handler_add(
+		ph, "void get_state(out int index, out int count)",
+		[](void *d, calldata_t *cd) {
+			auto *self = static_cast<OfficeSource *>(d);
+			calldata_set_int(cd, "index", self->current_index());
+			calldata_set_int(cd, "count", self->page_count());
+		},
+		this);
+
+	obs_hotkey_pair_register_source(
+		source_, "OfficeSource.Next", obs_module_text("Hotkey.Next"), "OfficeSource.Prev",
+		obs_module_text("Hotkey.Prev"),
+		[](void *d, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->next();
+			return pressed;
+		},
+		[](void *d, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->prev();
+			return pressed;
+		},
+		this, this);
+	obs_hotkey_register_source(
+		source_, "OfficeSource.First", obs_module_text("Hotkey.First"),
+		[](void *d, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->first();
+		},
+		this);
+	obs_hotkey_register_source(
+		source_, "OfficeSource.Last", obs_module_text("Hotkey.Last"),
+		[](void *d, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->last();
+		},
+		this);
+
+	worker_ = std::thread(&OfficeSource::worker_loop, this);
+	update(settings);
+}
+
+OfficeSource::~OfficeSource()
+{
+	watcher_.stop();
+	post({Job::Type::Quit});
+	if (worker_.joinable())
+		worker_.join();
+	free_textures();
+}
+
+void OfficeSource::free_textures()
+{
+	obs_enter_graphics();
+	gs_texture_destroy(cur_tex_);
+	gs_texture_destroy(prev_tex_);
+	cur_tex_ = prev_tex_ = nullptr;
+	obs_leave_graphics();
+}
+
+std::string OfficeSource::file_path() const
+{
+	std::lock_guard<std::mutex> lock(settings_mutex_);
+	return path_;
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+
+void OfficeSource::update(obs_data_t *settings)
+{
+	const std::string path = obs_data_get_string(settings, "file");
+	const uint32_t cw = (uint32_t)std::max<long long>(16, obs_data_get_int(settings, "canvas_width"));
+	const uint32_t ch = (uint32_t)std::max<long long>(16, obs_data_get_int(settings, "canvas_height"));
+
+	bool path_changed = false;
+	bool layout_changed = false;
+	{
+		std::lock_guard<std::mutex> lock(settings_mutex_);
+		path_changed = path != path_;
+		path_ = path;
+
+		RenderMode rm = render_mode_from_string(obs_data_get_string(settings, "render_mode"));
+		SizingMode sm = sizing_mode_from_string(obs_data_get_string(settings, "sizing"));
+		layout_changed = rm != render_mode_ || sm != sizing_ || cw != canvas_w_ || ch != canvas_h_;
+		render_mode_ = rm;
+		sizing_ = sm;
+
+		default_transition_.type = transition_from_string(obs_data_get_string(settings, "transition"));
+		default_transition_.duration_ms = (uint32_t)std::max<long long>(0, obs_data_get_int(settings, "transition_ms"));
+
+		slide_transitions_.clear();
+		obs_data_array_t *arr = obs_data_get_array(settings, "slide_transitions");
+		const size_t n = obs_data_array_count(arr);
+		for (size_t i = 0; i < n; ++i) {
+			obs_data_t *item = obs_data_array_item(arr, i);
+			TransitionSpec spec;
+			spec.type = transition_from_string(obs_data_get_string(item, "type"));
+			spec.duration_ms = (uint32_t)std::max<long long>(0, obs_data_get_int(item, "ms"));
+			slide_transitions_[(int)obs_data_get_int(item, "slide")] = spec;
+			obs_data_release(item);
+		}
+		obs_data_array_release(arr);
+	}
+
+	canvas_w_ = cw;
+	canvas_h_ = ch;
+
+	if (path_changed) {
+		target_index_ = 0;
+		post({Job::Type::Open});
+		watcher_.start(path, [this]() {
+			obs_log(LOG_INFO, "File changed on disk, reloading");
+			reload();
+		});
+	} else if (layout_changed) {
+		++layout_gen_;
+		queue_window(target_index_.load());
+	}
+}
+
+TransitionSpec OfficeSource::transition_for(int index)
+{
+	std::lock_guard<std::mutex> lock(settings_mutex_);
+	auto it = slide_transitions_.find(index);
+	return it != slide_transitions_.end() ? it->second : default_transition_;
+}
+
+// ---------------------------------------------------------------------------
+// Navigation
+
+void OfficeSource::go_to(int index)
+{
+	const int count = page_count_.load();
+	if (count <= 0)
+		return;
+	index = std::clamp(index, 0, count - 1);
+	if (target_index_.exchange(index) == index)
+		return;
+	queue_window(index);
+	emit_slide_changed();
+}
+
+void OfficeSource::reload()
+{
+	post({Job::Type::Open});
+}
+
+void OfficeSource::emit_slide_changed()
+{
+	calldata_t cd;
+	calldata_init(&cd);
+	calldata_set_ptr(&cd, "source", source_);
+	calldata_set_int(&cd, "index", target_index_.load());
+	calldata_set_int(&cd, "count", page_count_.load());
+	signal_handler_signal(obs_source_get_signal_handler(source_), "slide_changed", &cd);
+	calldata_free(&cd);
+}
+
+bool OfficeSource::copy_page_image(int index, PageImage &out)
+{
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		auto it = cache_.find(index);
+		if (it != cache_.end() && it->second.doc_gen == doc_gen_.load() && !it->second.image.empty()) {
+			out = it->second.image;
+			return true;
+		}
+	}
+	if (index >= 0 && index < page_count_.load())
+		post({Job::Type::Render, index});
+	return false;
+}
+
+// ---------------------------------------------------------------------------
+// Worker thread
+
+void OfficeSource::post(Job job)
+{
+	{
+		std::lock_guard<std::mutex> lock(job_mutex_);
+		if (job.type == Job::Type::Render) {
+			for (const Job &j : jobs_)
+				if (j.type == Job::Type::Render && j.index == job.index)
+					return;
+		}
+		if (job.type == Job::Type::Quit)
+			jobs_.push_front(job);
+		else
+			jobs_.push_back(job);
+	}
+	job_cv_.notify_one();
+}
+
+void OfficeSource::queue_window(int index)
+{
+	// Current page first so it appears fastest, then neighbours for the
+	// dock's next-slide preview and quick stepping.
+	post({Job::Type::Render, index});
+	if (index + 1 < page_count_.load())
+		post({Job::Type::Render, index + 1});
+	if (index > 0)
+		post({Job::Type::Render, index - 1});
+}
+
+void OfficeSource::worker_loop()
+{
+#ifdef _WIN32
+	// Office automation must run in a single-threaded apartment.
+	const bool com_ok = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+#endif
+
+	for (;;) {
+		Job job;
+		{
+			std::unique_lock<std::mutex> lock(job_mutex_);
+			job_cv_.wait(lock, [this] { return !jobs_.empty(); });
+			job = jobs_.front();
+			jobs_.pop_front();
+		}
+		if (job.type == Job::Type::Quit)
+			break;
+		if (job.type == Job::Type::Open)
+			do_open();
+		else
+			do_render(job.index);
+	}
+
+	doc_.reset();
+#ifdef _WIN32
+	if (com_ok)
+		CoUninitialize();
+#endif
+}
+
+void OfficeSource::do_open()
+{
+	const std::string path = file_path();
+	opening_ = true;
+	struct ClearFlag {
+		std::atomic<bool> &f;
+		~ClearFlag() { f = false; }
+	} clear_flag{opening_};
+
+	if (doc_)
+		doc_->close();
+	doc_.reset();
+	page_count_ = 0;
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		cache_.clear();
+	}
+	++doc_gen_;
+
+	if (path.empty()) {
+		emit_slide_changed();
+		return;
+	}
+
+	const DocKind kind = kind_from_path(path);
+	doc_ = create_document(path);
+	if (!doc_) {
+		show_open_error_popup(path, obs_module_text("Error.UnsupportedType"));
+		emit_slide_changed();
+		return;
+	}
+
+	OpenResult res = doc_->open(path, std::string());
+	if (!res.ok) {
+		if (res.app_missing) {
+			show_missing_app_popup(app_for_kind(kind) ? app_for_kind(kind) : "Office", path);
+		} else if (res.needs_password) {
+			// TODO(P4): ask for the user's own password and retry open().
+			show_open_error_popup(path, obs_module_text("Error.PasswordNotYet"));
+		} else if (!res.not_implemented) {
+			show_open_error_popup(path, res.error);
+		}
+
+		if (res.app_missing || res.not_implemented) {
+			// Keep the pipeline testable with placeholder pages.
+			doc_ = create_placeholder_document(kind, res.error);
+			res = doc_->open(path, std::string());
+		}
+		if (!res.ok) {
+			doc_.reset();
+			emit_slide_changed();
+			return;
+		}
+	}
+
+	doc_supports_transitions_ = doc_->supports_transitions();
+	page_count_ = doc_->page_count();
+	const int count = page_count_.load();
+	int idx = std::clamp(target_index_.load(), 0, std::max(0, count - 1));
+	target_index_ = idx;
+	obs_log(LOG_INFO, "Opened '%s' (%d pages)", path.c_str(), count);
+
+	queue_window(idx);
+	emit_slide_changed();
+}
+
+void OfficeSource::do_render(int index)
+{
+	if (!doc_ || index < 0 || index >= doc_->page_count())
+		return;
+
+	const uint64_t dgen = doc_gen_.load();
+	const uint64_t lgen = layout_gen_.load();
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		auto it = cache_.find(index);
+		if (it != cache_.end() && it->second.doc_gen == dgen && it->second.layout_gen == lgen)
+			return;
+	}
+
+	double pw = 0, ph = 0;
+	if (!doc_->page_size(index, pw, ph))
+		return;
+
+	SizingMode sizing;
+	{
+		std::lock_guard<std::mutex> lock(settings_mutex_);
+		sizing = sizing_;
+		// TODO(P1): Scroll mode renders a continuous strip (fit-to-width)
+		// and scrolls through it; paged layout is used for now.
+	}
+	const PixelSize size = scaled_page_size(pw, ph, canvas_w_.load(), canvas_h_.load(), sizing);
+
+	CachedPage page;
+	if (!doc_->render_page(index, size.width, size.height, page.image))
+		return;
+	page.doc_gen = dgen;
+	page.layout_gen = lgen;
+
+	std::lock_guard<std::mutex> lock(cache_mutex_);
+	cache_[index] = std::move(page);
+	// Keep memory bounded: drop pages far from the current one.
+	const int cur = target_index_.load();
+	for (auto it = cache_.begin(); it != cache_.end();) {
+		if (std::abs(it->first - cur) > 3)
+			it = cache_.erase(it);
+		else
+			++it;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Graphics thread
+
+void OfficeSource::tick(float seconds)
+{
+	transition_.tick(seconds);
+	if (!transition_.active() && prev_tex_) {
+		obs_enter_graphics();
+		gs_texture_destroy(prev_tex_);
+		prev_tex_ = nullptr;
+		obs_leave_graphics();
+	}
+
+	const int target = target_index_.load();
+	const uint64_t dgen = doc_gen_.load();
+	const uint64_t lgen = layout_gen_.load();
+
+	if (page_count_.load() == 0 && !opening_.load() && dgen != shown_doc_gen_) {
+		// Document closed or failed: clear the output.
+		free_textures();
+		shown_index_ = -1;
+		shown_doc_gen_ = dgen;
+		return;
+	}
+	if (target == shown_index_ && dgen == shown_doc_gen_ && lgen == shown_layout_gen_)
+		return;
+
+	std::lock_guard<std::mutex> lock(cache_mutex_);
+	auto it = cache_.find(target);
+	if (it == cache_.end() || it->second.doc_gen != dgen || it->second.layout_gen != lgen ||
+	    it->second.image.empty())
+		return; // not rendered yet; keep showing the old page
+
+	const PageImage &img = it->second.image;
+	const uint8_t *data = img.bgra.data();
+
+	obs_enter_graphics();
+	gs_texture_t *tex = gs_texture_create(img.width, img.height, GS_BGRA, 1, &data, 0);
+	const bool page_changed = target != shown_index_ && dgen == shown_doc_gen_ && cur_tex_;
+	if (page_changed && doc_supports_transitions_.load()) {
+		gs_texture_destroy(prev_tex_);
+		prev_tex_ = cur_tex_;
+		transition_.start(transition_for(target));
+	} else {
+		gs_texture_destroy(cur_tex_);
+		gs_texture_destroy(prev_tex_);
+		prev_tex_ = nullptr;
+		transition_.stop();
+	}
+	cur_tex_ = tex;
+	obs_leave_graphics();
+
+	shown_index_ = target;
+	shown_doc_gen_ = dgen;
+	shown_layout_gen_ = lgen;
+}
+
+static void draw_page(gs_texture_t *tex, uint32_t cw, uint32_t ch, float opacity)
+{
+	if (!tex || opacity <= 0.0f)
+		return;
+	const Placement p = place_centered(gs_texture_get_width(tex), gs_texture_get_height(tex), cw, ch);
+	if (p.width == 0 || p.height == 0)
+		return;
+
+	gs_effect_t *fade = fade_effect();
+	gs_effect_t *fx = fade ? fade : obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_effect_set_texture(gs_effect_get_param_by_name(fx, "image"), tex);
+	if (fade)
+		gs_effect_set_float(gs_effect_get_param_by_name(fx, "opacity"), opacity);
+
+	gs_matrix_push();
+	gs_matrix_translate3f(p.dst_x, p.dst_y, 0.0f);
+	while (gs_effect_loop(fx, "Draw"))
+		gs_draw_sprite_subregion(tex, 0, p.src_x, p.src_y, p.width, p.height);
+	gs_matrix_pop();
+}
+
+static void draw_black(uint32_t cw, uint32_t ch)
+{
+	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+	struct vec4 black;
+	vec4_set(&black, 0.0f, 0.0f, 0.0f, 1.0f);
+	gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &black);
+	while (gs_effect_loop(solid, "Solid"))
+		gs_draw_sprite(nullptr, 0, cw, ch);
+}
+
+void OfficeSource::render()
+{
+	if (!cur_tex_ && !prev_tex_)
+		return;
+
+	const uint32_t cw = canvas_w_.load();
+	const uint32_t ch = canvas_h_.load();
+	const TransitionFrame f = transition_.frame();
+
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+
+	if (f.active && fade_effect()) {
+		if (f.black_backdrop)
+			draw_black(cw, ch);
+		draw_page(prev_tex_, cw, ch, f.prev_opacity);
+		draw_page(cur_tex_, cw, ch, f.cur_opacity);
+	} else {
+		draw_page(cur_tex_, cw, ch, 1.0f);
+	}
+
+	gs_blend_state_pop();
+}
+
+// ---------------------------------------------------------------------------
+// obs_source_info
+
+static const char *kFileFilter =
+	"Documents (*.pptx *.ppsx *.ppt *.docx *.doc *.xlsx *.xlsm *.xls *.pdf);;"
+	"PowerPoint (*.pptx *.ppsx *.ppt);;Word (*.docx *.doc);;Excel (*.xlsx *.xlsm *.xls);;PDF (*.pdf);;"
+	"All files (*.*)";
+
+static obs_properties_t *get_properties(void *data)
+{
+	auto *self = static_cast<OfficeSource *>(data);
+	obs_properties_t *props = obs_properties_create();
+
+	std::string dir;
+	if (self) {
+		std::string path = self->file_path();
+		size_t slash = path.find_last_of("/\\");
+		if (slash != std::string::npos)
+			dir = path.substr(0, slash);
+	}
+	obs_properties_add_path(props, "file", obs_module_text("Prop.File"), OBS_PATH_FILE, kFileFilter,
+				dir.empty() ? nullptr : dir.c_str());
+
+	obs_properties_add_int(props, "canvas_width", obs_module_text("Prop.Width"), 16, 8192, 1);
+	obs_properties_add_int(props, "canvas_height", obs_module_text("Prop.Height"), 16, 8192, 1);
+
+	obs_property_t *p = obs_properties_add_list(props, "render_mode", obs_module_text("Prop.RenderMode"),
+						    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p, obs_module_text("RenderMode.Paged"), "paged");
+	obs_property_list_add_string(p, obs_module_text("RenderMode.Scroll"), "scroll");
+
+	p = obs_properties_add_list(props, "sizing", obs_module_text("Prop.Sizing"), OBS_COMBO_TYPE_LIST,
+				    OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p, obs_module_text("Sizing.Fit"), "fit");
+	obs_property_list_add_string(p, obs_module_text("Sizing.Stretch"), "stretch");
+	obs_property_list_add_string(p, obs_module_text("Sizing.Full"), "full");
+	obs_property_list_add_string(p, obs_module_text("Sizing.Fill"), "fill");
+
+	p = obs_properties_add_list(props, "transition", obs_module_text("Prop.Transition"), OBS_COMBO_TYPE_LIST,
+				    OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p, obs_module_text("Transition.Cut"), "cut");
+	obs_property_list_add_string(p, obs_module_text("Transition.Fade"), "fade");
+	obs_property_list_add_string(p, obs_module_text("Transition.FadeToBlack"), "fade_to_black");
+
+	p = obs_properties_add_int(props, "transition_ms", obs_module_text("Prop.TransitionMs"), 0, 10000, 50);
+	obs_property_int_set_suffix(p, " ms");
+
+	obs_properties_add_button(props, "apply_all", obs_module_text("Prop.ApplyAll"),
+				  [](obs_properties_t *, obs_property_t *, void *d) {
+					  // Drop per-slide overrides so every slide uses the default.
+					  auto *s = static_cast<OfficeSource *>(d);
+					  obs_data_t *settings = obs_source_get_settings(s->source());
+					  obs_data_array_t *empty = obs_data_array_create();
+					  obs_data_set_array(settings, "slide_transitions", empty);
+					  obs_data_array_release(empty);
+					  obs_source_update(s->source(), settings);
+					  obs_data_release(settings);
+					  return true;
+				  });
+
+	obs_properties_add_button(props, "prev", obs_module_text("Prop.Prev"),
+				  [](obs_properties_t *, obs_property_t *, void *d) {
+					  static_cast<OfficeSource *>(d)->prev();
+					  return false;
+				  });
+	obs_properties_add_button(props, "next", obs_module_text("Prop.Next"),
+				  [](obs_properties_t *, obs_property_t *, void *d) {
+					  static_cast<OfficeSource *>(d)->next();
+					  return false;
+				  });
+	obs_properties_add_button(props, "reload", obs_module_text("Prop.Reload"),
+				  [](obs_properties_t *, obs_property_t *, void *d) {
+					  static_cast<OfficeSource *>(d)->reload();
+					  return false;
+				  });
+	return props;
+}
+
+static void get_defaults(obs_data_t *settings)
+{
+	obs_data_set_default_int(settings, "canvas_width", 1920);
+	obs_data_set_default_int(settings, "canvas_height", 1080);
+	obs_data_set_default_string(settings, "render_mode", "paged");
+	obs_data_set_default_string(settings, "sizing", "fit");
+	obs_data_set_default_string(settings, "transition", "fade");
+	obs_data_set_default_int(settings, "transition_ms", 500);
+}
+
+void OfficeSource::register_source()
+{
+	obs_source_info info = {};
+	info.id = kSourceId;
+	info.type = OBS_SOURCE_TYPE_INPUT;
+	// TODO(P3): add OBS_SOURCE_AUDIO once embedded media audio is routed.
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
+	info.icon_type = OBS_ICON_TYPE_SLIDESHOW;
+	info.get_name = [](void *) { return obs_module_text("SourceName"); };
+	info.create = [](obs_data_t *settings, obs_source_t *source) -> void * {
+		return new OfficeSource(settings, source);
+	};
+	info.destroy = [](void *data) { delete static_cast<OfficeSource *>(data); };
+	info.update = [](void *data, obs_data_t *settings) { static_cast<OfficeSource *>(data)->update(settings); };
+	info.get_defaults = get_defaults;
+	info.get_properties = get_properties;
+	info.get_width = [](void *data) { return static_cast<OfficeSource *>(data)->width(); };
+	info.get_height = [](void *data) { return static_cast<OfficeSource *>(data)->height(); };
+	info.video_tick = [](void *data, float seconds) { static_cast<OfficeSource *>(data)->tick(seconds); };
+	info.video_render = [](void *data, gs_effect_t *) { static_cast<OfficeSource *>(data)->render(); };
+	obs_register_source(&info);
+}
+
+} // namespace oos
