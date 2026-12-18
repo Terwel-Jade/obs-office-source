@@ -14,6 +14,7 @@
 #include <QPushButton>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 namespace oos {
 
@@ -60,10 +61,49 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 	buttons->addWidget(nextButton_, 1);
 	buttons->addWidget(lastButton_);
 
+	// Scroll-mode controls (shown only when the source is scrolling).
+	scrollRow_ = new QWidget;
+	scrollUpButton_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.ScrollUp")));
+	scrollDownButton_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.ScrollDown")));
+	zoomOutButton_ = new QPushButton("-");
+	zoomOutButton_->setToolTip(QString::fromUtf8(obs_module_text("Dock.ZoomOut")));
+	zoomInButton_ = new QPushButton("+");
+	zoomInButton_->setToolTip(QString::fromUtf8(obs_module_text("Dock.ZoomIn")));
+	zoomLabel_ = new QLabel("100%");
+	zoomLabel_->setAlignment(Qt::AlignCenter);
+	zoomLabel_->setMinimumWidth(48);
+	auto *scrollLayout = new QHBoxLayout(scrollRow_);
+	scrollLayout->setContentsMargins(0, 0, 0, 0);
+	scrollLayout->addWidget(scrollUpButton_, 1);
+	scrollLayout->addWidget(scrollDownButton_, 1);
+	scrollLayout->addSpacing(8);
+	scrollLayout->addWidget(zoomOutButton_);
+	scrollLayout->addWidget(zoomLabel_);
+	scrollLayout->addWidget(zoomInButton_);
+	scrollRow_->setVisible(false);
+	currentView_->setToolTip(QString::fromUtf8(obs_module_text("Dock.ScrollHint")));
+	currentView_->installEventFilter(this);
+
 	auto *layout = new QVBoxLayout(this);
 	layout->addWidget(sourceCombo_);
 	layout->addLayout(previews, 1);
 	layout->addLayout(buttons);
+	layout->addWidget(scrollRow_);
+
+	connect(scrollUpButton_, &QPushButton::clicked, this, [this]() {
+		withSource([](OfficeSource *os) { os->scroll_screens(-0.5); });
+	});
+	connect(scrollDownButton_, &QPushButton::clicked, this, [this]() {
+		withSource([](OfficeSource *os) { os->scroll_screens(0.5); });
+	});
+	connect(zoomOutButton_, &QPushButton::clicked, this, [this]() {
+		withSource([](OfficeSource *os) { os->zoom_by(-10); });
+		refreshPreviews();
+	});
+	connect(zoomInButton_, &QPushButton::clicked, this, [this]() {
+		withSource([](OfficeSource *os) { os->zoom_by(10); });
+		refreshPreviews();
+	});
 
 	connect(sourceCombo_, &QComboBox::currentIndexChanged, this, &ControlDock::onSourceSelected);
 	connect(prevButton_, &QPushButton::clicked, this, [this]() { callProc("prev"); });
@@ -97,6 +137,31 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 ControlDock::~ControlDock()
 {
 	disconnectSignals();
+}
+
+template<typename F> void ControlDock::withSource(F fn)
+{
+	obs_source_t *s = selectedSource();
+	if (OfficeSource *os = office_source_from(s))
+		fn(os);
+	obs_source_release(s);
+}
+
+bool ControlDock::eventFilter(QObject *watched, QEvent *event)
+{
+	if (watched == currentView_ && event->type() == QEvent::Wheel) {
+		const int dy = static_cast<QWheelEvent *>(event)->angleDelta().y();
+		withSource([dy](OfficeSource *os) {
+			if (os->scroll_mode())
+				os->scroll_steps(-(double)dy / 120.0);
+			else if (dy < 0)
+				os->next();
+			else if (dy > 0)
+				os->prev();
+		});
+		return true;
+	}
+	return QWidget::eventFilter(watched, event);
 }
 
 obs_source_t *ControlDock::selectedSource() const
@@ -207,6 +272,9 @@ void ControlDock::refreshPreviews()
 	const bool ok = os != nullptr;
 	for (QPushButton *b : {firstButton_, prevButton_, nextButton_, lastButton_})
 		b->setEnabled(ok && os->page_count() > 0);
+	scrollRow_->setVisible(ok && os->scroll_mode());
+	if (ok)
+		zoomLabel_->setText(QString("%1%").arg(os->zoom_percent()));
 
 	if (!ok) {
 		pageLabel_->setText("-");

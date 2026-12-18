@@ -8,6 +8,7 @@
 #include <util/bmem.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #ifdef _WIN32
@@ -110,6 +111,34 @@ OfficeSource::OfficeSource(obs_data_t *settings, obs_source_t *source) : source_
 				static_cast<OfficeSource *>(d)->last();
 		},
 		this);
+	obs_hotkey_pair_register_source(
+		source_, "OfficeSource.ScrollDown", obs_module_text("Hotkey.ScrollDown"), "OfficeSource.ScrollUp",
+		obs_module_text("Hotkey.ScrollUp"),
+		[](void *d, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->scroll_screens(0.5);
+			return pressed;
+		},
+		[](void *d, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->scroll_screens(-0.5);
+			return pressed;
+		},
+		this, this);
+	obs_hotkey_pair_register_source(
+		source_, "OfficeSource.ZoomIn", obs_module_text("Hotkey.ZoomIn"), "OfficeSource.ZoomOut",
+		obs_module_text("Hotkey.ZoomOut"),
+		[](void *d, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->zoom_by(10);
+			return pressed;
+		},
+		[](void *d, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->zoom_by(-10);
+			return pressed;
+		},
+		this, this);
 
 	worker_ = std::thread(&OfficeSource::worker_loop, this);
 	update(settings);
@@ -122,6 +151,7 @@ OfficeSource::~OfficeSource()
 	if (worker_.joinable())
 		worker_.join();
 	free_textures();
+	free_tiles();
 }
 
 void OfficeSource::free_textures()
@@ -157,7 +187,10 @@ void OfficeSource::update(obs_data_t *settings)
 
 		RenderMode rm = render_mode_from_string(obs_data_get_string(settings, "render_mode"));
 		SizingMode sm = sizing_mode_from_string(obs_data_get_string(settings, "sizing"));
-		layout_changed = rm != render_mode_ || sm != sizing_ || cw != canvas_w_ || ch != canvas_h_;
+		const int zoom = (int)std::clamp<long long>(obs_data_get_int(settings, "zoom"), 25, 400);
+		layout_changed = rm != render_mode_ || sm != sizing_ || cw != canvas_w_ || ch != canvas_h_ ||
+				 zoom != zoom_percent_.load();
+		zoom_percent_ = zoom;
 		render_mode_ = rm;
 		sizing_ = sm;
 
@@ -183,6 +216,7 @@ void OfficeSource::update(obs_data_t *settings)
 
 	if (path_changed) {
 		target_index_ = 0;
+		scroll_target_ = 0;
 		post({Job::Type::Open});
 		watcher_.start(path, [this]() {
 			obs_log(LOG_INFO, "File changed on disk, reloading");
@@ -190,7 +224,7 @@ void OfficeSource::update(obs_data_t *settings)
 		});
 	} else if (layout_changed) {
 		++layout_gen_;
-		queue_window(target_index_.load());
+		post({Job::Type::Relayout});
 	}
 }
 
@@ -210,10 +244,117 @@ void OfficeSource::go_to(int index)
 	if (count <= 0)
 		return;
 	index = std::clamp(index, 0, count - 1);
+
+	if (effective_scroll_.load()) {
+		std::shared_ptr<const StripLayout> strip;
+		{
+			std::lock_guard<std::mutex> lock(strip_mutex_);
+			strip = strip_;
+		}
+		if (strip && index < (int)strip->tops.size()) {
+			const int64_t max = strip_max_scroll(*strip, canvas_h_.load());
+			scroll_target_ = std::clamp<int64_t>(strip->tops[index], 0, max);
+			if (target_index_.exchange(index) != index)
+				emit_slide_changed();
+		}
+		return;
+	}
+
 	if (target_index_.exchange(index) == index)
 		return;
 	queue_window(index);
 	emit_slide_changed();
+}
+
+void OfficeSource::next()
+{
+	go_to(target_index_.load() + 1);
+}
+
+void OfficeSource::prev()
+{
+	if (effective_scroll_.load()) {
+		// Like a PDF viewer: first back to the top of the current page.
+		std::shared_ptr<const StripLayout> strip;
+		{
+			std::lock_guard<std::mutex> lock(strip_mutex_);
+			strip = strip_;
+		}
+		const int cur = target_index_.load();
+		if (strip && cur >= 0 && cur < (int)strip->tops.size() && scroll_target_.load() > strip->tops[cur] + 2) {
+			go_to(cur);
+			scroll_target_ = std::clamp<int64_t>(strip->tops[cur], 0, strip_max_scroll(*strip, canvas_h_.load()));
+			return;
+		}
+	}
+	go_to(target_index_.load() - 1);
+}
+
+void OfficeSource::scroll_by(int64_t pixels)
+{
+	if (!effective_scroll_.load())
+		return;
+	std::shared_ptr<const StripLayout> strip;
+	{
+		std::lock_guard<std::mutex> lock(strip_mutex_);
+		strip = strip_;
+	}
+	if (!strip)
+		return;
+	const uint32_t ch = canvas_h_.load();
+	const int64_t target = std::clamp<int64_t>(scroll_target_.load() + pixels, 0, strip_max_scroll(*strip, ch));
+	scroll_target_ = target;
+	// "Current page" is the one under the top third of the screen.
+	const int page = strip_page_at(*strip, target + ch / 3);
+	if (page >= 0 && target_index_.exchange(page) != page)
+		emit_slide_changed();
+}
+
+void OfficeSource::set_zoom(int percent)
+{
+	percent = std::clamp(percent, 25, 400);
+	if (percent == zoom_percent_.load())
+		return;
+	obs_data_t *settings = obs_source_get_settings(source_);
+	obs_data_set_int(settings, "zoom", percent);
+	obs_source_update(source_, settings); // -> update() -> relayout
+	obs_data_release(settings);
+}
+
+void OfficeSource::handle_nav_key(int key)
+{
+	const bool scroll = effective_scroll_.load();
+	switch (key) {
+	case NavUp:
+		scroll ? scroll_steps(-1) : prev();
+		break;
+	case NavDown:
+		scroll ? scroll_steps(1) : next();
+		break;
+	case NavPageUp:
+		scroll ? scroll_screens(-1) : prev();
+		break;
+	case NavPageDown:
+		scroll ? scroll_screens(1) : next();
+		break;
+	case NavHome:
+		first();
+		break;
+	case NavEnd:
+		if (scroll)
+			scroll_by(INT64_MAX / 4);
+		else
+			last();
+		break;
+	case NavLeft:
+		prev();
+		break;
+	case NavRight:
+		next();
+		break;
+	default:
+		break;
+	}
 }
 
 void OfficeSource::reload()
@@ -254,10 +395,16 @@ void OfficeSource::post(Job job)
 {
 	{
 		std::lock_guard<std::mutex> lock(job_mutex_);
-		if (job.type == Job::Type::Render) {
-			for (const Job &j : jobs_)
-				if (j.type == Job::Type::Render && j.index == job.index)
-					return;
+		for (const Job &j : jobs_) {
+			if (j.type != job.type)
+				continue;
+			if (job.type == Job::Type::Render && j.index == job.index)
+				return;
+			if (job.type == Job::Type::RenderTile && j.index == job.index && j.row == job.row &&
+			    j.strip_gen == job.strip_gen)
+				return;
+			if (job.type == Job::Type::Relayout)
+				return;
 		}
 		if (job.type == Job::Type::Quit)
 			jobs_.push_front(job);
@@ -295,10 +442,22 @@ void OfficeSource::worker_loop()
 		}
 		if (job.type == Job::Type::Quit)
 			break;
-		if (job.type == Job::Type::Open)
+		switch (job.type) {
+		case Job::Type::Open:
 			do_open();
-		else
+			break;
+		case Job::Type::Relayout:
+			rebuild_strip();
+			if (!effective_scroll_.load())
+				queue_window(target_index_.load());
+			break;
+		case Job::Type::RenderTile:
+			do_render_tile(job);
+			break;
+		default:
 			do_render(job.index);
+			break;
+		}
 	}
 
 	doc_.reset();
@@ -324,10 +483,13 @@ void OfficeSource::do_open()
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex_);
 		cache_.clear();
+		tile_cache_.clear();
 	}
 	++doc_gen_;
+	page_sizes_.clear();
 
 	if (path.empty()) {
+		rebuild_strip();
 		emit_slide_changed();
 		return;
 	}
@@ -358,6 +520,7 @@ void OfficeSource::do_open()
 		}
 		if (!res.ok) {
 			doc_.reset();
+			rebuild_strip();
 			emit_slide_changed();
 			return;
 		}
@@ -370,8 +533,94 @@ void OfficeSource::do_open()
 	target_index_ = idx;
 	obs_log(LOG_INFO, "Opened '%s' (%d pages)", path.c_str(), count);
 
-	queue_window(idx);
+	for (int i = 0; i < count; ++i) {
+		PageSizePt ps;
+		if (!doc_->page_size(i, ps.width, ps.height))
+			ps = PageSizePt{595.0, 842.0};
+		page_sizes_.push_back(ps);
+	}
+	rebuild_strip();
+	if (effective_scroll_.load())
+		go_to(idx); // scroll to the remembered page (no-op if unchanged)
+	else
+		queue_window(idx);
 	emit_slide_changed();
+}
+
+void OfficeSource::rebuild_strip()
+{
+	RenderMode mode;
+	{
+		std::lock_guard<std::mutex> lock(settings_mutex_);
+		mode = render_mode_;
+	}
+	bool scroll = mode == RenderMode::Scroll;
+	if (mode == RenderMode::Auto)
+		scroll = doc_ && doc_->kind() != DocKind::Presentation;
+
+	std::shared_ptr<const StripLayout> old;
+	std::shared_ptr<const StripLayout> fresh;
+	if (scroll && !page_sizes_.empty())
+		fresh = std::make_shared<StripLayout>(
+			make_strip(page_sizes_, canvas_w_.load(), zoom_percent_.load() / 100.0));
+	{
+		std::lock_guard<std::mutex> lock(strip_mutex_);
+		old = strip_;
+		strip_ = fresh;
+		++strip_gen_;
+	}
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		tile_cache_.clear();
+	}
+	effective_scroll_ = scroll;
+
+	if (fresh) {
+		// Keep the same place in the document across zoom/size changes.
+		int64_t target = scroll_target_.load();
+		if (old && old->total_h > 0 && old.get() != fresh.get())
+			target = (int64_t)std::llround((double)target * (double)fresh->total_h / (double)old->total_h);
+		scroll_target_ = std::clamp<int64_t>(target, 0, strip_max_scroll(*fresh, canvas_h_.load()));
+	}
+}
+
+void OfficeSource::do_render_tile(const Job &job)
+{
+	if (!doc_ || job.strip_gen != strip_gen_.load())
+		return;
+	std::shared_ptr<const StripLayout> strip;
+	{
+		std::lock_guard<std::mutex> lock(strip_mutex_);
+		strip = strip_;
+	}
+	if (!strip || job.index < 0 || job.index >= (int)strip->heights.size())
+		return;
+
+	// Skip tiles the user has already scrolled far away from.
+	const int64_t ch = canvas_h_.load();
+	const int64_t tile_top = strip->tops[job.index] + (int64_t)job.row * kTileHeight;
+	const int64_t target = scroll_target_.load();
+	if (tile_top + kTileHeight < target - 2 * ch || tile_top > target + 3 * ch)
+		return;
+
+	const std::pair<int, int> key{job.index, job.row};
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		auto it = tile_cache_.find(key);
+		if (it != tile_cache_.end() && it->second.strip_gen == job.strip_gen)
+			return;
+	}
+
+	const TileRect r = strip_tile_rect(*strip, canvas_w_.load(), job.index, job.row);
+	if (r.width == 0 || r.height == 0)
+		return;
+	CachedTile tile;
+	if (!doc_->render_region(job.index, strip->page_w, strip->heights[job.index], r.x, r.y, r.width, r.height,
+				 tile.image))
+		return;
+	tile.strip_gen = job.strip_gen;
+	std::lock_guard<std::mutex> lock(cache_mutex_);
+	tile_cache_[key] = std::move(tile);
 }
 
 void OfficeSource::do_render(int index)
@@ -424,6 +673,16 @@ void OfficeSource::do_render(int index)
 
 void OfficeSource::tick(float seconds)
 {
+	if (effective_scroll_.load() || shown_strip_) {
+		if (cur_tex_ || prev_tex_) {
+			free_textures();
+			shown_index_ = -1;
+		}
+		tick_scroll(seconds);
+		if (effective_scroll_.load())
+			return;
+	}
+
 	transition_.tick(seconds);
 	if (!transition_.active() && prev_tex_) {
 		obs_enter_graphics();
@@ -509,6 +768,10 @@ static void draw_black(uint32_t cw, uint32_t ch)
 
 void OfficeSource::render()
 {
+	if (shown_strip_) {
+		render_scroll();
+		return;
+	}
 	if (!cur_tex_ && !prev_tex_)
 		return;
 
@@ -528,6 +791,119 @@ void OfficeSource::render()
 		draw_page(cur_tex_, cw, ch, 1.0f);
 	}
 
+	gs_blend_state_pop();
+}
+
+// ---------------------------------------------------------------------------
+// Scroll mode (graphics thread)
+
+void OfficeSource::free_tiles()
+{
+	if (tile_tex_.empty())
+		return;
+	obs_enter_graphics();
+	for (auto &kv : tile_tex_)
+		gs_texture_destroy(kv.second);
+	obs_leave_graphics();
+	tile_tex_.clear();
+}
+
+void OfficeSource::tick_scroll(float seconds)
+{
+	std::shared_ptr<const StripLayout> strip;
+	uint64_t gen;
+	{
+		std::lock_guard<std::mutex> lock(strip_mutex_);
+		strip = strip_;
+		gen = strip_gen_.load();
+	}
+	if (strip != shown_strip_) {
+		free_tiles();
+		const bool first = !shown_strip_;
+		shown_strip_ = strip;
+		if (first)
+			scroll_pos_ = (double)scroll_target_.load(); // no animated jump when the mode starts
+	}
+	if (!strip)
+		return;
+
+	// Smooth scrolling: ease towards the target (about 150 ms to settle).
+	const double target = (double)scroll_target_.load();
+	const double k = 1.0 - std::exp(-(double)seconds * 18.0);
+	scroll_pos_ += (target - scroll_pos_) * k;
+	if (std::fabs(target - scroll_pos_) < 0.5)
+		scroll_pos_ = target;
+
+	const uint32_t cw = canvas_w_.load();
+	const uint32_t ch = canvas_h_.load();
+	const int64_t pos = (int64_t)std::floor(scroll_pos_);
+
+	// Visible tiles first, then one screen above and below for smooth scrolling.
+	std::vector<TileDraw> wanted = strip_visible_tiles(*strip, cw, ch, pos);
+	for (const TileDraw &t : strip_visible_tiles(*strip, cw, ch * 3, pos - (int64_t)ch))
+		wanted.push_back(t);
+
+	std::set<std::pair<int, int>> keep;
+	std::vector<std::pair<int, int>> missing;
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		for (const TileDraw &t : wanted) {
+			const std::pair<int, int> key{t.page, t.row};
+			if (!keep.insert(key).second || tile_tex_.count(key))
+				continue;
+			auto it = tile_cache_.find(key);
+			if (it != tile_cache_.end() && it->second.strip_gen == gen && !it->second.image.empty()) {
+				const PageImage &img = it->second.image;
+				const uint8_t *data = img.bgra.data();
+				obs_enter_graphics();
+				tile_tex_[key] = gs_texture_create(img.width, img.height, GS_BGRA, 1, &data, 0);
+				obs_leave_graphics();
+				tile_cache_.erase(it); // the GPU copy is enough
+			} else {
+				missing.push_back(key);
+			}
+		}
+	}
+	for (const auto &key : missing)
+		post({Job::Type::RenderTile, key.first, key.second, gen});
+
+	// Drop textures that scrolled well out of range.
+	for (auto it = tile_tex_.begin(); it != tile_tex_.end();) {
+		if (!keep.count(it->first)) {
+			obs_enter_graphics();
+			gs_texture_destroy(it->second);
+			obs_leave_graphics();
+			it = tile_tex_.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void OfficeSource::render_scroll()
+{
+	const StripLayout &strip = *shown_strip_;
+	const uint32_t cw = canvas_w_.load();
+	const uint32_t ch = canvas_h_.load();
+	const double base = std::floor(scroll_pos_);
+	const float frac = (float)(scroll_pos_ - base);
+
+	gs_effect_t *fx = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *image = gs_effect_get_param_by_name(fx, "image");
+
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+	for (const TileDraw &t : strip_visible_tiles(strip, cw, ch, (int64_t)base)) {
+		auto it = tile_tex_.find({t.page, t.row});
+		if (it == tile_tex_.end() || !it->second)
+			continue; // still rendering
+		gs_effect_set_texture(image, it->second);
+		gs_matrix_push();
+		gs_matrix_translate3f(t.dst_x, t.dst_y - frac, 0.0f);
+		while (gs_effect_loop(fx, "Draw"))
+			gs_draw_sprite_subregion(it->second, 0, 0, t.src_y, t.width, t.height);
+		gs_matrix_pop();
+	}
 	gs_blend_state_pop();
 }
 
@@ -559,6 +935,7 @@ static obs_properties_t *get_properties(void *data)
 
 	obs_property_t *p = obs_properties_add_list(props, "render_mode", obs_module_text("Prop.RenderMode"),
 						    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(p, obs_module_text("RenderMode.Auto"), "auto");
 	obs_property_list_add_string(p, obs_module_text("RenderMode.Paged"), "paged");
 	obs_property_list_add_string(p, obs_module_text("RenderMode.Scroll"), "scroll");
 
@@ -568,6 +945,10 @@ static obs_properties_t *get_properties(void *data)
 	obs_property_list_add_string(p, obs_module_text("Sizing.Stretch"), "stretch");
 	obs_property_list_add_string(p, obs_module_text("Sizing.Full"), "full");
 	obs_property_list_add_string(p, obs_module_text("Sizing.Fill"), "fill");
+
+	p = obs_properties_add_int_slider(props, "zoom", obs_module_text("Prop.Zoom"), 25, 400, 5);
+	obs_property_int_set_suffix(p, "%");
+	obs_property_set_long_description(p, obs_module_text("Prop.Zoom.Help"));
 
 	p = obs_properties_add_list(props, "transition", obs_module_text("Prop.Transition"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_STRING);
@@ -613,7 +994,8 @@ static void get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, "canvas_width", 1920);
 	obs_data_set_default_int(settings, "canvas_height", 1080);
-	obs_data_set_default_string(settings, "render_mode", "paged");
+	obs_data_set_default_string(settings, "render_mode", "auto");
+	obs_data_set_default_int(settings, "zoom", 100);
 	obs_data_set_default_string(settings, "sizing", "fit");
 	obs_data_set_default_string(settings, "transition", "fade");
 	obs_data_set_default_int(settings, "transition_ms", 500);
@@ -625,7 +1007,50 @@ void OfficeSource::register_source()
 	info.id = kSourceId;
 	info.type = OBS_SOURCE_TYPE_INPUT;
 	// TODO(P3): add OBS_SOURCE_AUDIO once embedded media audio is routed.
-	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
+	// INTERACTION: right-click > Interact gives mouse wheel and arrow keys.
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_INTERACTION;
+	info.mouse_wheel = [](void *data, const struct obs_mouse_event *, int x_delta, int y_delta) {
+		(void)x_delta;
+		auto *self = static_cast<OfficeSource *>(data);
+		if (self->scroll_mode())
+			self->scroll_steps(-(double)y_delta / 120.0);
+		else if (y_delta < 0)
+			self->next();
+		else if (y_delta > 0)
+			self->prev();
+	};
+	info.key_click = [](void *data, const struct obs_key_event *event, bool key_up) {
+		if (key_up || !event)
+			return;
+		int key = -1;
+#if defined(_WIN32)
+		switch (event->native_vkey) {
+		case 0x26: key = NavUp; break;       // VK_UP
+		case 0x28: key = NavDown; break;     // VK_DOWN
+		case 0x21: key = NavPageUp; break;   // VK_PRIOR
+		case 0x22: key = NavPageDown; break; // VK_NEXT
+		case 0x24: key = NavHome; break;     // VK_HOME
+		case 0x23: key = NavEnd; break;      // VK_END
+		case 0x25: key = NavLeft; break;     // VK_LEFT
+		case 0x27: key = NavRight; break;    // VK_RIGHT
+		case 0x20: key = NavPageDown; break; // VK_SPACE
+		}
+#elif defined(__APPLE__)
+		switch (event->native_vkey) {
+		case 126: key = NavUp; break;
+		case 125: key = NavDown; break;
+		case 116: key = NavPageUp; break;
+		case 121: key = NavPageDown; break;
+		case 115: key = NavHome; break;
+		case 119: key = NavEnd; break;
+		case 123: key = NavLeft; break;
+		case 124: key = NavRight; break;
+		case 49: key = NavPageDown; break; // space
+		}
+#endif
+		if (key >= 0)
+			static_cast<OfficeSource *>(data)->handle_nav_key(key);
+	};
 	info.icon_type = OBS_ICON_TYPE_SLIDESHOW;
 	info.get_name = [](void *) { return obs_module_text("SourceName"); };
 	info.create = [](obs_data_t *settings, obs_source_t *source) -> void * {

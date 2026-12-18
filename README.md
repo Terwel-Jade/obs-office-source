@@ -27,8 +27,18 @@ What works in this build:
 - Popup when the needed Office app is not installed.
 - Auto-reload when the file changes on disk (debounced).
 
-Not yet: embedded video/audio (static export only), scroll mode (renders as
-paged), password prompt (encrypted files show a message), macOS Office backend.
+- **Scroll mode** (default for PDF/Word/Excel via "Auto"): pages stacked like a
+  browser PDF viewer, smooth scrolling, zoom 25-400%. Scroll with the mouse
+  wheel or arrow/Page/Home/End keys in OBS's Interact window (right-click the
+  source > Interact), the dock's scroll and zoom buttons or the mouse wheel
+  over the dock preview, or the Scroll/Zoom hotkeys.
+- **Export cache**: Office exports are kept in
+  `%LOCALAPPDATA%\obs-office-source\cache` (newest 30) and reused until the
+  file changes, so reopening is instant. Files opened with a password are
+  never cached.
+
+Not yet: embedded video/audio (static export only), password prompt (encrypted
+files show a message), macOS Office backend.
 
 ## Roadmap
 

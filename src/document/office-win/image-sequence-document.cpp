@@ -6,12 +6,13 @@
 namespace oos {
 
 ImageSequenceDocument::ImageSequenceDocument(DocKind kind, std::vector<std::wstring> files, double page_w_pt,
-					     double page_h_pt, std::wstring folder_to_remove)
+					     double page_h_pt, std::wstring folder_to_remove, bool owns_files)
 	: kind_(kind),
 	  files_(std::move(files)),
 	  w_pt_(page_w_pt),
 	  h_pt_(page_h_pt),
-	  folder_(std::move(folder_to_remove))
+	  folder_(std::move(folder_to_remove)),
+	  owns_(owns_files)
 {
 }
 
@@ -40,10 +41,11 @@ void ImageSequenceDocument::close()
 		static_cast<IWICImagingFactory *>(factory_)->Release();
 		factory_ = nullptr;
 	}
-	for (const auto &f : files_)
-		DeleteFileW(f.c_str());
+	if (owns_)
+		for (const auto &f : files_)
+			DeleteFileW(f.c_str());
 	files_.clear();
-	if (!folder_.empty()) {
+	if (owns_ && !folder_.empty()) {
 		RemoveDirectoryW(folder_.c_str());
 		folder_.clear();
 	}

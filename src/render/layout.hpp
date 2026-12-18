@@ -5,7 +5,8 @@
 
 namespace oos {
 
-enum class RenderMode { Paged, Scroll };
+// Auto: scroll for PDF/Word/Excel (browser-like), paged for PowerPoint.
+enum class RenderMode { Auto, Paged, Scroll };
 enum class SizingMode { Fit, Stretch, Full, Fill };
 
 RenderMode render_mode_from_string(const char *s);

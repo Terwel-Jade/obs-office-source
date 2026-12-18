@@ -8,7 +8,11 @@ namespace oos {
 
 RenderMode render_mode_from_string(const char *s)
 {
-	return (s && strcmp(s, "scroll") == 0) ? RenderMode::Scroll : RenderMode::Paged;
+	if (s && strcmp(s, "scroll") == 0)
+		return RenderMode::Scroll;
+	if (s && strcmp(s, "paged") == 0)
+		return RenderMode::Paged;
+	return RenderMode::Auto;
 }
 
 SizingMode sizing_mode_from_string(const char *s)

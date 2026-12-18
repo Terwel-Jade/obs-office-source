@@ -19,7 +19,9 @@
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -41,12 +43,24 @@ public:
 	uint32_t height() const { return canvas_h_.load(); }
 
 	// Navigation (any thread).
-	void next() { go_to(target_index_.load() + 1); }
-	void prev() { go_to(target_index_.load() - 1); }
+	void next();
+	void prev();
 	void first() { go_to(0); }
 	void last() { go_to(page_count_.load() - 1); }
 	void go_to(int index);
 	void reload();
+
+	// Scroll mode (any thread). Ignored in paged mode.
+	void scroll_by(int64_t pixels);
+	void scroll_screens(double screens) { scroll_by((int64_t)(screens * canvas_h_.load() * 0.9)); }
+	void scroll_steps(double steps) { scroll_by((int64_t)(steps * canvas_h_.load() / 8.0)); }
+	// Zoom in percent (25-400). Saved into the source settings.
+	void set_zoom(int percent);
+	void zoom_by(int delta_percent) { set_zoom(zoom_percent_.load() + delta_percent); }
+	int zoom_percent() const { return zoom_percent_.load(); }
+	bool scroll_mode() const { return effective_scroll_.load(); }
+	// Arrow/Page keys from the Interact window and the dock.
+	void handle_nav_key(int key); // NavKey values
 
 	int current_index() const { return target_index_.load(); }
 	int page_count() const { return page_count_.load(); }
@@ -60,14 +74,21 @@ public:
 
 private:
 	struct Job {
-		enum class Type { Open, Render, Quit } type;
-		int index = 0;
+		enum class Type { Open, Relayout, Render, RenderTile, Quit } type;
+		int index = 0; // page
+		int row = 0;   // tile row (RenderTile)
+		uint64_t strip_gen = 0;
 	};
 
 	void worker_loop();
 	void post(Job job);
 	void do_open();
 	void do_render(int index);
+	void do_render_tile(const Job &job);
+	void rebuild_strip(); // worker: page sizes + canvas/zoom -> strip_
+	void tick_scroll(float seconds);
+	void render_scroll();
+	void free_tiles();
 	void queue_window(int index); // current, next and previous pages
 	TransitionSpec transition_for(int index);
 	void emit_slide_changed();
@@ -78,7 +99,7 @@ private:
 	// Settings
 	mutable std::mutex settings_mutex_;
 	std::string path_;
-	RenderMode render_mode_ = RenderMode::Paged;
+	RenderMode render_mode_ = RenderMode::Auto;
 	SizingMode sizing_ = SizingMode::Fit;
 	TransitionSpec default_transition_;
 	std::map<int, TransitionSpec> slide_transitions_; // per-slide overrides
@@ -90,6 +111,20 @@ private:
 	std::atomic<int> target_index_{0};
 	std::atomic<int> page_count_{0};
 	std::atomic<bool> doc_supports_transitions_{true};
+
+	// Scroll mode
+	std::atomic<bool> effective_scroll_{false}; // render mode resolved for this document
+	std::atomic<int> zoom_percent_{100};
+	std::atomic<int64_t> scroll_target_{0};      // where scrolling is heading, strip pixels
+	std::mutex strip_mutex_;
+	std::shared_ptr<const StripLayout> strip_; // current layout (null in paged mode)
+	std::atomic<uint64_t> strip_gen_{0};
+	std::vector<PageSizePt> page_sizes_; // worker thread only
+	struct CachedTile {
+		PageImage image;
+		uint64_t strip_gen = 0;
+	};
+	std::map<std::pair<int, int>, CachedTile> tile_cache_; // under cache_mutex_
 
 	// Worker
 	std::thread worker_;
@@ -116,9 +151,15 @@ private:
 	uint64_t shown_doc_gen_ = 0;
 	uint64_t shown_layout_gen_ = 0;
 	TransitionState transition_;
+	double scroll_pos_ = 0.0; // eased towards scroll_target_
+	std::shared_ptr<const StripLayout> shown_strip_;
+	std::map<std::pair<int, int>, gs_texture_t *> tile_tex_;
+	int last_signalled_page_ = -1;
 
 	FileWatcher watcher_;
 };
+
+enum NavKey { NavUp, NavDown, NavPageUp, NavPageDown, NavHome, NavEnd, NavLeft, NavRight };
 
 // Frees the shared page-fade effect (call while graphics still exist).
 void unload_effects();

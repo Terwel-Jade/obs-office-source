@@ -144,7 +144,7 @@ long trailing_number(const std::wstring &name)
 }
 
 // Fallback: Presentation.Export writes one PNG per slide into a folder.
-Result export_slide_images(IDispatch *pres, SlideImages &images)
+Result export_slide_images(IDispatch *pres, const std::wstring &folder, SlideImages &images)
 {
 	Result r;
 	Disp setup = get_object(pres, L"PageSetup", &r);
@@ -172,7 +172,6 @@ Result export_slide_images(IDispatch *pres, SlideImages &images)
 	// 2560 px wide covers a 1440p canvas at full sharpness.
 	const long px_w = 2560;
 	const long px_h = (long)(px_w * h_pt / w_pt + 0.5);
-	const std::wstring folder = make_temp_path(L"slides", L"");
 	CreateDirectoryW(folder.c_str(), nullptr);
 
 	NamedArgs args;
@@ -205,7 +204,7 @@ Result export_slide_images(IDispatch *pres, SlideImages &images)
 }
 
 Result export_powerpoint(const std::wstring &src, const std::wstring &password, const std::wstring &pdf,
-			 SlideImages &images)
+			 const std::wstring &slides_folder, SlideImages &images)
 {
 	Result r;
 	Disp app = create_app(DocKind::Presentation, r);
@@ -242,7 +241,7 @@ Result export_powerpoint(const std::wstring &src, const std::wstring &password, 
 			// embedded) but still export as pictures.
 			obs_log(LOG_WARNING, "PowerPoint PDF export failed (%s); exporting slide images instead",
 				r.message().c_str());
-			r = export_slide_images(pres_v.dispatch(), images);
+			r = export_slide_images(pres_v.dispatch(), slides_folder, images);
 		}
 		call(pres_v.dispatch(), L"Close");
 	}
@@ -328,6 +327,145 @@ Result export_excel(const std::wstring &src, const std::wstring &password, const
 	return r;
 }
 
+// ---------------------------------------------------------------------------
+// Export cache: %LOCALAPPDATA%\obs-office-source\cache, keyed by the file's
+// path, size and modification time, so reopening an unchanged file (OBS
+// restart, scene switch) skips Office entirely. Never used for files opened
+// with a password, so no decrypted copy is kept on disk.
+
+std::wstring cache_root()
+{
+	wchar_t buf[MAX_PATH];
+	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH)
+		return {};
+	std::wstring root = std::wstring(buf, n) + L"\\obs-office-source";
+	CreateDirectoryW(root.c_str(), nullptr);
+	root += L"\\cache";
+	CreateDirectoryW(root.c_str(), nullptr);
+	return root + L"\\";
+}
+
+std::wstring cache_key(const std::wstring &src, DocKind kind)
+{
+	WIN32_FILE_ATTRIBUTE_DATA fa;
+	if (!GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &fa))
+		return {};
+	std::wstring id = src;
+	std::transform(id.begin(), id.end(), id.begin(), ::towlower);
+	uint64_t h = 1469598103934665603ULL; // FNV-1a
+	auto mix = [&h](const void *data, size_t len) {
+		const auto *b = static_cast<const unsigned char *>(data);
+		for (size_t i = 0; i < len; ++i) {
+			h ^= b[i];
+			h *= 1099511628211ULL;
+		}
+	};
+	mix(id.data(), id.size() * sizeof(wchar_t));
+	mix(&fa.nFileSizeHigh, sizeof(fa.nFileSizeHigh));
+	mix(&fa.nFileSizeLow, sizeof(fa.nFileSizeLow));
+	mix(&fa.ftLastWriteTime, sizeof(fa.ftLastWriteTime));
+	const int k = (int)kind;
+	mix(&k, sizeof(k));
+	wchar_t out[24];
+	swprintf(out, 24, L"%016llx", (unsigned long long)h);
+	return out;
+}
+
+bool file_exists(const std::wstring &p)
+{
+	return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::vector<std::wstring> list_pngs_sorted(const std::wstring &folder)
+{
+	std::vector<std::pair<long, std::wstring>> found;
+	WIN32_FIND_DATAW fd;
+	HANDLE hf = FindFirstFileW((folder + L"\\*.png").c_str(), &fd);
+	if (hf != INVALID_HANDLE_VALUE) {
+		do {
+			found.emplace_back(trailing_number(fd.cFileName), folder + L"\\" + fd.cFileName);
+		} while (FindNextFileW(hf, &fd));
+		FindClose(hf);
+	}
+	std::sort(found.begin(), found.end());
+	std::vector<std::wstring> out;
+	for (auto &f : found)
+		out.push_back(std::move(f.second));
+	return out;
+}
+
+void remove_folder_flat(const std::wstring &folder)
+{
+	WIN32_FIND_DATAW fd;
+	HANDLE hf = FindFirstFileW((folder + L"\\*").c_str(), &fd);
+	if (hf != INVALID_HANDLE_VALUE) {
+		do {
+			if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+				DeleteFileW((folder + L"\\" + fd.cFileName).c_str());
+		} while (FindNextFileW(hf, &fd));
+		FindClose(hf);
+	}
+	RemoveDirectoryW(folder.c_str());
+}
+
+// Keep the newest kMaxCacheEntries exports.
+void prune_cache(const std::wstring &root)
+{
+	constexpr size_t kMaxCacheEntries = 30;
+	struct Entry {
+		ULONGLONG time;
+		std::wstring path;
+		bool dir;
+	};
+	std::vector<Entry> entries;
+	WIN32_FIND_DATAW fd;
+	HANDLE hf = FindFirstFileW((root + L"*").c_str(), &fd);
+	if (hf == INVALID_HANDLE_VALUE)
+		return;
+	do {
+		std::wstring name = fd.cFileName;
+		if (name == L"." || name == L"..")
+			continue;
+		ULONGLONG t = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+		entries.push_back({t, root + name, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0});
+	} while (FindNextFileW(hf, &fd));
+	FindClose(hf);
+	if (entries.size() <= kMaxCacheEntries)
+		return;
+	std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.time > b.time; });
+	for (size_t i = kMaxCacheEntries; i < entries.size(); ++i) {
+		if (entries[i].dir)
+			remove_folder_flat(entries[i].path);
+		else
+			DeleteFileW(entries[i].path.c_str());
+	}
+}
+
+void touch(const std::wstring &p)
+{
+	HANDLE h = CreateFileW(p.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+	FILETIME now;
+	GetSystemTimeAsFileTime(&now);
+	SetFileTime(h, nullptr, nullptr, &now);
+	CloseHandle(h);
+}
+
+bool read_page_size(const std::wstring &folder, double &w, double &h)
+{
+	std::ifstream f(std::filesystem::path(folder + L"\\page.txt"));
+	return static_cast<bool>(f >> w >> h) && w > 0 && h > 0;
+}
+
+void write_page_size(const std::wstring &folder, double w, double h)
+{
+	std::ofstream f(std::filesystem::path(folder + L"\\page.txt"));
+	f << w << " " << h << "\n";
+}
+
 } // namespace
 
 OfficeComDocument::OfficeComDocument(DocKind kind) : kind_(kind) {}
@@ -371,8 +509,45 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 		return r;
 	}
 
+	// Reuse an earlier export of this exact file version.
+	const bool use_cache = password.empty();
+	const std::wstring root = use_cache ? cache_root() : std::wstring();
+	const std::wstring key = root.empty() ? std::wstring() : cache_key(src, kind_);
+	const std::wstring cached_pdf = key.empty() ? std::wstring() : root + key + L".pdf";
+	const std::wstring cached_slides = key.empty() ? std::wstring() : root + key + L"-slides";
+	if (!key.empty()) {
+		if (file_exists(cached_pdf)) {
+			auto doc = std::make_unique<PdfiumDocument>();
+			if (doc->open(narrow(cached_pdf), std::string()).ok) {
+				touch(cached_pdf);
+				obs_log(LOG_INFO, "Using cached export for '%s'", path.c_str());
+				pdf_ = std::move(doc);
+				r.ok = true;
+				return r;
+			}
+			DeleteFileW(cached_pdf.c_str());
+		}
+		double w = 0, h = 0;
+		if (read_page_size(cached_slides, w, h)) {
+			auto files = list_pngs_sorted(cached_slides);
+			if (!files.empty()) {
+				auto doc = std::make_unique<ImageSequenceDocument>(kind_, std::move(files), w, h,
+										   std::wstring(), false);
+				if (doc->open(path, std::string()).ok) {
+					touch(cached_slides);
+					obs_log(LOG_INFO, "Using cached slide images for '%s'", path.c_str());
+					pdf_ = std::move(doc);
+					r.ok = true;
+					return r;
+				}
+			}
+		}
+		remove_folder_flat(cached_slides); // incomplete or unreadable
+	}
+
 	ScopedMessageFilter filter;
 	const std::wstring pdf = make_temp_path(L"export", L".pdf");
+	const std::wstring slides_folder = key.empty() ? make_temp_path(L"slides", L"") : cached_slides;
 
 	// Office opens a private copy: the original is never locked or written,
 	// and a copy the user has open in PowerPoint is never touched or closed.
@@ -390,7 +565,7 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	SlideImages slide_images;
 	switch (kind_) {
 	case DocKind::Presentation:
-		res = export_powerpoint(open_path, pw, pdf, slide_images);
+		res = export_powerpoint(open_path, pw, pdf, slides_folder, slide_images);
 		break;
 	case DocKind::WordDocument:
 		res = export_word(open_path, pw, pdf);
@@ -412,8 +587,14 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 		DeleteFileW(pdf.c_str());
 		obs_log(LOG_INFO, "Exported %d slide images in %llu ms", (int)slide_images.files.size(),
 			(unsigned long long)(GetTickCount64() - t0));
+		const bool cached = !key.empty();
+		if (cached) {
+			write_page_size(slides_folder, slide_images.w_pt, slide_images.h_pt); // marks the entry complete
+			prune_cache(root);
+		}
 		pdf_ = std::make_unique<ImageSequenceDocument>(kind_, std::move(slide_images.files), slide_images.w_pt,
-							       slide_images.h_pt, slide_images.folder);
+							       slide_images.h_pt, cached ? std::wstring() : slides_folder,
+							       !cached);
 		OpenResult ir = pdf_->open(path, std::string());
 		if (!ir.ok) {
 			pdf_.reset();
@@ -423,14 +604,10 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 		r.ok = true;
 		return r;
 	}
-	if (!slide_images.folder.empty()) {
-		// Fallback failed too: clean up whatever it wrote.
-		for (const auto &f : slide_images.files)
-			DeleteFileW(f.c_str());
-		RemoveDirectoryW(slide_images.folder.c_str());
-	}
+	if (!slide_images.folder.empty())
+		remove_folder_flat(slide_images.folder); // fallback failed too
 
-	if (!res.ok() || GetFileAttributesW(pdf.c_str()) == INVALID_FILE_ATTRIBUTES) {
+	if (!res.ok() || !file_exists(pdf)) {
 		DeleteFileW(pdf.c_str());
 		if (mentions_password(res) || (password.empty() && is_encrypted_ooxml(src)))
 			r.needs_password = true;
@@ -440,9 +617,16 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	}
 	obs_log(LOG_INFO, "Export finished in %llu ms", (unsigned long long)(GetTickCount64() - t0));
 
-	temp_pdf_ = pdf;
+	std::wstring final_pdf = pdf;
+	if (!cached_pdf.empty() &&
+	    MoveFileExW(pdf.c_str(), cached_pdf.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+		final_pdf = cached_pdf;
+		prune_cache(root);
+	} else {
+		temp_pdf_ = pdf; // not cached: delete on close
+	}
 	pdf_ = std::make_unique<PdfiumDocument>();
-	OpenResult pr = pdf_->open(narrow(pdf), std::string());
+	OpenResult pr = pdf_->open(narrow(final_pdf), std::string());
 	if (!pr.ok) {
 		close();
 		r.error = "Could not read the exported pages: " + pr.error;

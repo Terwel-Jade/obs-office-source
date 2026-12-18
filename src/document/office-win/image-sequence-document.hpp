@@ -13,8 +13,10 @@ namespace oos {
 // slides as pictures. Owns the files and deletes them on close.
 class ImageSequenceDocument final : public Document {
 public:
+	// owns_files: delete the images (and folder_to_remove) on close. Cached
+	// exports are not owned.
 	ImageSequenceDocument(DocKind kind, std::vector<std::wstring> files, double page_w_pt, double page_h_pt,
-			      std::wstring folder_to_remove);
+			      std::wstring folder_to_remove, bool owns_files = true);
 	~ImageSequenceDocument() override;
 
 	OpenResult open(const std::string &, const std::string &) override;
@@ -29,6 +31,7 @@ private:
 	std::vector<std::wstring> files_;
 	double w_pt_, h_pt_;
 	std::wstring folder_;
+	bool owns_ = true;
 	void *factory_ = nullptr; // IWICImagingFactory
 };
 

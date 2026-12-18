@@ -34,6 +34,8 @@ private:
 	void disconnectSignals();
 	void callProc(const char *name);
 	void setPreview(QLabel *label, obs_source_t *source, int index);
+	bool eventFilter(QObject *watched, QEvent *event) override;
+	template<typename F> void withSource(F fn);
 
 	static void onSlideChanged(void *data, calldata_t *cd);
 
@@ -45,6 +47,12 @@ private:
 	QPushButton *prevButton_;
 	QPushButton *nextButton_;
 	QPushButton *lastButton_;
+	QWidget *scrollRow_;
+	QPushButton *scrollUpButton_;
+	QPushButton *scrollDownButton_;
+	QPushButton *zoomOutButton_;
+	QPushButton *zoomInButton_;
+	QLabel *zoomLabel_;
 	QTimer *timer_;
 	obs_weak_source_t *weakSource_ = nullptr;
 };
