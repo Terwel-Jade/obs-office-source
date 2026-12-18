@@ -63,7 +63,21 @@ What works in this build:
   numbered thumbnails of every slide/page, like a slide sorter. Click to
   select, double-click or Enter to go there; the slide on air is highlighted.
 
-Not yet: macOS Office backend, media in legacy .ppt files.
+- **macOS** (first build, not yet tested on a Mac): Office files are exported
+  by the installed PowerPoint/Word/Excel for Mac through Apple events and
+  rendered with the bundled PDFium (libpdfium.dylib inside the .plugin).
+  The app works on a private copy in the shared Office folder
+  (~/Library/Group Containers/UBF8T346G9.Office/obs-office-source), so the
+  original is never touched. The first time, macOS asks to let OBS control
+  each Office app (System Settings > Privacy & Security > Automation); if
+  that permission is refused, the source shows how to turn it back on.
+  The Office app may briefly show the document while it exports. Exports are
+  cached in ~/Library/Caches/obs-office-source. Password-protected Word and
+  Excel files work; PowerPoint for Mac can't take a password from automation,
+  so use an unprotected copy of a protected deck. Exports with fonts that
+  can't be embedded have no picture fallback on Mac yet.
+
+Not yet: media in legacy .ppt files.
 
 ## Roadmap
 
@@ -73,8 +87,8 @@ Not yet: macOS Office backend, media in legacy .ppt files.
 | P1 | PDF via PDFium, paged + browser-like scroll and zoom (done) |
 | P2 | Windows Office backend via COM + PDF export, picture fallback, cache (done) |
 | P3 | Embedded video/audio with its own mixer channel, per-slide transitions in the dock (done) |
-| P4 | Native file watchers, light text/format overlays, own-password prompt (built, testing) |
-| P5 | macOS Office backend (ScriptingBridge) |
+| P4 | Native file watchers, light text/format overlays, own-password prompt, All slides window (done) |
+| P5 | macOS Office backend (Apple events) + bundled PDFium; built by GitHub Actions (in progress) |
 
 Password-protected files: the plugin asks for **your own** password and
 opens the file with standard decryption. It never uses password-cracking or

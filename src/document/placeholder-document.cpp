@@ -47,12 +47,12 @@ static void hue_to_rgb(float h, uint8_t &r, uint8_t &g, uint8_t &b)
 	float rf = 0, gf = 0, bf = 0;
 	int seg = (int)(h * 6.0f) % 6;
 	switch (seg) {
-	case 0: rf = 1, gf = x; break;
-	case 1: rf = x, gf = 1; break;
-	case 2: gf = 1, bf = x; break;
-	case 3: gf = x, bf = 1; break;
-	case 4: rf = x, bf = 1; break;
-	default: rf = 1, bf = x; break;
+	case 0: rf = 1; gf = x; break;
+	case 1: rf = x; gf = 1; break;
+	case 2: gf = 1; bf = x; break;
+	case 3: gf = x; bf = 1; break;
+	case 4: rf = x; bf = 1; break;
+	default: rf = 1; bf = x; break;
 	}
 	r = (uint8_t)(rf * 160 + 40);
 	g = (uint8_t)(gf * 160 + 40);

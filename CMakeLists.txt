@@ -7,12 +7,8 @@ project(${_name} VERSION ${_version})
 # The dock and the "Office app missing" popups need both of these.
 option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" ON)
 option(ENABLE_QT "Use Qt functionality" ON)
-# shortcut: off on macOS until libpdfium.dylib is bundled into the .plugin (P5); a linked but unbundled dylib would stop the plugin loading.
-if(WIN32)
-  set(_pdfium_default ON)
-else()
-  set(_pdfium_default OFF)
-endif()
+# PDFium is on by default on Windows and macOS (Office export renders through it).
+set(_pdfium_default ON)
 option(ENABLE_PDFIUM "Build the PDFium-based PDF backend (downloads PDFium pinned in buildspec.json)" ${_pdfium_default})
 option(OOS_BUILD_TESTS "Build layout-test, the self-check for the scroll layout maths" OFF)
 
@@ -154,6 +150,20 @@ if(ENABLE_PDFIUM)
   target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${PDFIUM_INCLUDE_DIR}")
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "${PDFIUM_LIBRARY}")
   target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE HAVE_PDFIUM=1)
+
+  if(OS_MACOS)
+    # Bundle libpdfium.dylib (universal, install name @rpath/libpdfium.dylib)
+    # into obs-office-source.plugin/Contents/Frameworks and sign it with the plugin.
+    set(_pdfium_dylib "${PDFIUM_ROOT_USED}/lib/libpdfium.dylib")
+    set_target_properties(
+      ${CMAKE_PROJECT_NAME}
+      PROPERTIES
+        XCODE_EMBED_FRAMEWORKS "${_pdfium_dylib}"
+        XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY YES
+        XCODE_EMBED_FRAMEWORKS_REMOVE_HEADERS_ON_COPY YES
+        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@loader_path/../Frameworks"
+    )
+  endif()
 
   if(OS_WINDOWS)
     # pdfium.dll sits next to the plugin DLL; OBS searches the plugin's own folder.
