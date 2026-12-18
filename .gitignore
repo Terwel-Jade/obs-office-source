@@ -33,3 +33,10 @@
 /third_party/pdfium/*
 !/third_party/pdfium/README.md
 toolchain-report.txt
+
+# Build output (already covered by /*, listed explicitly)
+build_x64/
+build_*/
+.deps/
+release/
+.removed-*/
