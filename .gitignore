@@ -3,6 +3,10 @@
 
 # Except for default project files
 !/.github
+!/build-aux
+!/scripts
+!/tests
+!/third_party
 !/ci
 
 !/cmake
