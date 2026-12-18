@@ -42,7 +42,9 @@ target_compile_options(
 )
 set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
 
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE src)
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE src third_party/miniz)
+# Vendored third-party C: don't let its warnings fail the build.
+set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/W0,-w>")
 
 target_sources(
   ${CMAKE_PROJECT_NAME}
@@ -60,6 +62,10 @@ target_sources(
     src/document/document-factory.cpp
     src/document/placeholder-document.cpp
     src/document/placeholder-document.hpp
+    src/document/pptx-media.cpp
+    src/document/pptx-media.hpp
+    third_party/miniz/miniz.c
+    third_party/miniz/miniz.h
     src/util/file-watcher.cpp
     src/util/file-watcher.hpp
     src/ui/control-dock.cpp

@@ -8,8 +8,10 @@
 #include <util/bmem.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cctype>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -111,6 +113,26 @@ OfficeSource::OfficeSource(obs_data_t *settings, obs_source_t *source) : source_
 				static_cast<OfficeSource *>(d)->last();
 		},
 		this);
+	proc_handler_add(
+		ph, "void media_play_pause()",
+		[](void *d, calldata_t *) { static_cast<OfficeSource *>(d)->media_toggle_pause(); }, this);
+	proc_handler_add(
+		ph, "void media_restart()",
+		[](void *d, calldata_t *) { static_cast<OfficeSource *>(d)->media_restart_current(); }, this);
+	obs_hotkey_register_source(
+		source_, "OfficeSource.MediaPlayPause", obs_module_text("Hotkey.MediaPlayPause"),
+		[](void *d, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->media_toggle_pause();
+		},
+		this);
+	obs_hotkey_register_source(
+		source_, "OfficeSource.MediaRestart", obs_module_text("Hotkey.MediaRestart"),
+		[](void *d, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				static_cast<OfficeSource *>(d)->media_restart_current();
+		},
+		this);
 	obs_hotkey_pair_register_source(
 		source_, "OfficeSource.ScrollDown", obs_module_text("Hotkey.ScrollDown"), "OfficeSource.ScrollUp",
 		obs_module_text("Hotkey.ScrollUp"),
@@ -150,6 +172,7 @@ OfficeSource::~OfficeSource()
 	post({Job::Type::Quit});
 	if (worker_.joinable())
 		worker_.join();
+	clear_media();
 	free_textures();
 	free_tiles();
 }
@@ -191,6 +214,7 @@ void OfficeSource::update(obs_data_t *settings)
 		layout_changed = rm != render_mode_ || sm != sizing_ || cw != canvas_w_ || ch != canvas_h_ ||
 				 zoom != zoom_percent_.load();
 		zoom_percent_ = zoom;
+		media_autoplay_ = obs_data_get_bool(settings, "media_autoplay");
 		render_mode_ = rm;
 		sizing_ = sm;
 
@@ -235,6 +259,51 @@ TransitionSpec OfficeSource::transition_for(int index)
 	return it != slide_transitions_.end() ? it->second : default_transition_;
 }
 
+TransitionSpec OfficeSource::default_transition() const
+{
+	std::lock_guard<std::mutex> lock(settings_mutex_);
+	return default_transition_;
+}
+
+bool OfficeSource::get_slide_transition(int index, TransitionSpec &out) const
+{
+	std::lock_guard<std::mutex> lock(settings_mutex_);
+	auto it = slide_transitions_.find(index);
+	if (it == slide_transitions_.end())
+		return false;
+	out = it->second;
+	return true;
+}
+
+void OfficeSource::set_slide_transition(int index, const TransitionSpec *spec)
+{
+	// Rebuild the settings array (the file itself is never touched).
+	std::map<int, TransitionSpec> next;
+	{
+		std::lock_guard<std::mutex> lock(settings_mutex_);
+		next = slide_transitions_;
+	}
+	if (spec)
+		next[index] = *spec;
+	else
+		next.erase(index);
+
+	obs_data_array_t *arr = obs_data_array_create();
+	for (const auto &kv : next) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_int(item, "slide", kv.first);
+		obs_data_set_string(item, "type", transition_to_string(kv.second.type));
+		obs_data_set_int(item, "ms", kv.second.duration_ms);
+		obs_data_array_push_back(arr, item);
+		obs_data_release(item);
+	}
+	obs_data_t *settings = obs_source_get_settings(source_);
+	obs_data_set_array(settings, "slide_transitions", arr);
+	obs_source_update(source_, settings);
+	obs_data_release(settings);
+	obs_data_array_release(arr);
+}
+
 // ---------------------------------------------------------------------------
 // Navigation
 
@@ -263,6 +332,7 @@ void OfficeSource::go_to(int index)
 	if (target_index_.exchange(index) == index)
 		return;
 	queue_window(index);
+	sync_media(index, true);
 	emit_slide_changed();
 }
 
@@ -450,6 +520,7 @@ void OfficeSource::worker_loop()
 			rebuild_strip();
 			if (!effective_scroll_.load())
 				queue_window(target_index_.load());
+			sync_media(target_index_.load(), false); // stops media in scroll mode
 			break;
 		case Job::Type::RenderTile:
 			do_render_tile(job);
@@ -476,6 +547,7 @@ void OfficeSource::do_open()
 		~ClearFlag() { f = false; }
 	} clear_flag{opening_};
 
+	clear_media();
 	if (doc_)
 		doc_->close();
 	doc_.reset();
@@ -544,6 +616,10 @@ void OfficeSource::do_open()
 		go_to(idx); // scroll to the remembered page (no-op if unchanged)
 	else
 		queue_window(idx);
+
+	if (kind == DocKind::Presentation)
+		load_media(path, count, doc_gen_.load());
+	sync_media(idx, true);
 	emit_slide_changed();
 }
 
@@ -789,9 +865,271 @@ void OfficeSource::render()
 		draw_page(cur_tex_, cw, ch, f.cur_opacity);
 	} else {
 		draw_page(cur_tex_, cw, ch, 1.0f);
+		if (cur_tex_)
+			render_media(gs_texture_get_width(cur_tex_), gs_texture_get_height(cur_tex_), cw, ch);
 	}
 
 	gs_blend_state_pop();
+}
+
+// ---------------------------------------------------------------------------
+// Embedded media
+
+static bool is_pptx_package(const std::string &path)
+{
+	const size_t dot = path.find_last_of('.');
+	if (dot == std::string::npos)
+		return false;
+	std::string ext = path.substr(dot + 1);
+	for (char &c : ext)
+		c = (char)std::tolower((unsigned char)c);
+	return ext == "pptx" || ext == "ppsx" || ext == "pptm" || ext == "potx";
+}
+
+std::shared_ptr<OfficeSource::MediaSet> OfficeSource::media_snapshot() const
+{
+	std::lock_guard<std::mutex> lock(media_mutex_);
+	return media_;
+}
+
+void OfficeSource::load_media(const std::string &path, int page_count, uint64_t doc_gen)
+{
+	if (!is_pptx_package(path))
+		return; // legacy .ppt: no media support (TODO)
+
+	PptxMedia found;
+	std::string error;
+	if (!extract_pptx_media(path, media_cache_dir(path), page_count, found, error)) {
+		if (!error.empty())
+			obs_log(LOG_WARNING, "Embedded media not loaded: %s", error.c_str());
+		return;
+	}
+	if (found.empty())
+		return;
+
+	auto set = std::make_shared<MediaSet>();
+	set->doc_gen = doc_gen;
+	int n = 0;
+	for (size_t page = 0; page < found.pages.size(); ++page) {
+		for (const SlideMedia &m : found.pages[page]) {
+			obs_data_t *s = obs_data_create();
+			obs_data_set_bool(s, "is_local_file", true);
+			obs_data_set_string(s, "local_file", m.file.c_str());
+			obs_data_set_bool(s, "looping", m.loop);
+			obs_data_set_bool(s, "restart_on_activate", false);
+			obs_data_set_bool(s, "close_when_inactive", false);
+			obs_data_set_bool(s, "clear_on_media_end", false);
+			obs_data_set_bool(s, "hw_decode", true);
+			const std::string name = "office-media-" + std::to_string(page + 1) + "-" + std::to_string(++n);
+			obs_source_t *child = obs_source_create_private("ffmpeg_source", name.c_str(), s);
+			obs_data_release(s);
+			if (!child) {
+				obs_log(LOG_WARNING, "Could not create a media source for %s", m.file.c_str());
+				continue;
+			}
+			obs_source_media_stop(child); // only plays while its slide is shown
+			obs_source_add_active_child(source_, child);
+			MediaItem item;
+			item.source = child;
+			item.page = (int)page;
+			item.info = m;
+			set->items.push_back(std::move(item));
+		}
+	}
+	obs_log(LOG_INFO, "Embedded media: %d item(s)", (int)set->items.size());
+	std::lock_guard<std::mutex> lock(media_mutex_);
+	media_ = std::move(set);
+}
+
+void OfficeSource::clear_media()
+{
+	std::shared_ptr<MediaSet> old;
+	{
+		std::lock_guard<std::mutex> lock(media_mutex_);
+		old.swap(media_);
+	}
+	if (!old)
+		return;
+	// Other threads only hold a snapshot for the length of one call; wait for
+	// them so no child is released while it is being drawn or mixed.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (old.use_count() > 1 && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	for (MediaItem &item : old->items) {
+		obs_source_media_stop(item.source);
+		obs_source_remove_active_child(source_, item.source);
+		obs_source_release(item.source);
+	}
+}
+
+int OfficeSource::media_count(int page) const
+{
+	auto set = media_snapshot();
+	if (!set)
+		return 0;
+	int n = 0;
+	for (const MediaItem &item : set->items)
+		n += item.page == page;
+	return n;
+}
+
+void OfficeSource::sync_media(int page, bool restart)
+{
+	auto set = media_snapshot();
+	if (!set)
+		return;
+	// Media plays only in paged mode, while the source is on Program/Preview.
+	const bool can_play = !effective_scroll_.load() && obs_source_showing(source_);
+	for (const MediaItem &item : set->items) {
+		const obs_media_state st = obs_source_media_get_state(item.source);
+		const bool busy = st == OBS_MEDIA_STATE_PLAYING || st == OBS_MEDIA_STATE_PAUSED ||
+				  st == OBS_MEDIA_STATE_OPENING || st == OBS_MEDIA_STATE_BUFFERING;
+		if (can_play && item.page == page) {
+			if (restart && media_autoplay_.load())
+				obs_source_media_restart(item.source);
+		} else if (busy) {
+			obs_source_media_stop(item.source);
+		}
+	}
+}
+
+void OfficeSource::media_toggle_pause()
+{
+	auto set = media_snapshot();
+	if (!set || effective_scroll_.load())
+		return;
+	const int page = target_index_.load();
+	for (const MediaItem &item : set->items) {
+		if (item.page != page)
+			continue;
+		switch (obs_source_media_get_state(item.source)) {
+		case OBS_MEDIA_STATE_PLAYING:
+			obs_source_media_play_pause(item.source, true);
+			break;
+		case OBS_MEDIA_STATE_PAUSED:
+			obs_source_media_play_pause(item.source, false);
+			break;
+		default:
+			obs_source_media_restart(item.source);
+			break;
+		}
+	}
+}
+
+void OfficeSource::media_restart_current()
+{
+	auto set = media_snapshot();
+	if (!set || effective_scroll_.load())
+		return;
+	const int page = target_index_.load();
+	for (const MediaItem &item : set->items)
+		if (item.page == page)
+			obs_source_media_restart(item.source);
+}
+
+void OfficeSource::show()
+{
+	// Like PowerPoint starting the slide show: the current slide's media
+	// starts when the source appears.
+	sync_media(target_index_.load(), true);
+}
+
+void OfficeSource::hide()
+{
+	sync_media(-1, false);
+}
+
+void OfficeSource::render_media(uint32_t tex_w, uint32_t tex_h, uint32_t cw, uint32_t ch)
+{
+	auto set = media_snapshot();
+	if (!set || set->doc_gen != shown_doc_gen_)
+		return;
+	const Placement p = place_centered(tex_w, tex_h, cw, ch);
+	// Where the whole page lies on the canvas (it may be cropped by Fill/Full).
+	const float ox = p.dst_x - (float)p.src_x;
+	const float oy = p.dst_y - (float)p.src_y;
+
+	for (const MediaItem &item : set->items) {
+		if (item.page != shown_index_ || !item.info.video)
+			continue;
+		const obs_media_state st = obs_source_media_get_state(item.source);
+		if (st != OBS_MEDIA_STATE_PLAYING && st != OBS_MEDIA_STATE_PAUSED && st != OBS_MEDIA_STATE_ENDED)
+			continue; // the poster frame is already in the slide picture
+		const uint32_t vw = obs_source_get_width(item.source);
+		const uint32_t vh = obs_source_get_height(item.source);
+		if (!vw || !vh)
+			continue;
+		const float rx = ox + (float)(item.info.x * tex_w);
+		const float ry = oy + (float)(item.info.y * tex_h);
+		const float rw = (float)(item.info.w * tex_w);
+		const float rh = (float)(item.info.h * tex_h);
+		if (rw < 1.0f || rh < 1.0f)
+			continue;
+		gs_matrix_push();
+		gs_matrix_translate3f(rx, ry, 0.0f);
+		gs_matrix_scale3f(rw / (float)vw, rh / (float)vh, 1.0f);
+		obs_source_video_render(item.source);
+		gs_matrix_pop();
+	}
+}
+
+static inline size_t ns_to_frames(size_t sample_rate, uint64_t ns)
+{
+	return (size_t)((ns / 1000000ULL) * sample_rate / 1000ULL + (ns % 1000000ULL) * sample_rate / 1000000000ULL);
+}
+
+bool OfficeSource::audio_render(uint64_t *ts_out, struct obs_source_audio_mix *audio_output, uint32_t mixers,
+				size_t channels, size_t sample_rate)
+{
+	auto set = media_snapshot();
+	if (!set || set->items.empty())
+		return false;
+
+	uint64_t min_ts = 0;
+	for (const MediaItem &item : set->items) {
+		if (obs_source_audio_pending(item.source))
+			continue;
+		const uint64_t ts = obs_source_get_audio_timestamp(item.source);
+		if (ts && (!min_ts || ts < min_ts))
+			min_ts = ts;
+	}
+	if (!min_ts)
+		return false;
+
+	struct obs_source_audio_mix child;
+	for (const MediaItem &item : set->items) {
+		if (obs_source_audio_pending(item.source))
+			continue;
+		const uint64_t ts = obs_source_get_audio_timestamp(item.source);
+		if (!ts)
+			continue;
+		const size_t pos = ns_to_frames(sample_rate, ts - min_ts);
+		if (pos >= AUDIO_OUTPUT_FRAMES)
+			continue;
+		const size_t count = AUDIO_OUTPUT_FRAMES - pos;
+		obs_source_get_audio_mix(item.source, &child);
+		for (size_t mix = 0; mix < MAX_AUDIO_MIXES; ++mix) {
+			if ((mixers & (1u << mix)) == 0)
+				continue;
+			for (size_t ch = 0; ch < channels; ++ch) {
+				float *out = audio_output->output[mix].data[ch] + pos;
+				const float *in = child.output[mix].data[ch];
+				for (size_t i = 0; i < count; ++i)
+					out[i] += in[i];
+			}
+		}
+	}
+	*ts_out = min_ts;
+	return true;
+}
+
+void OfficeSource::enum_active(obs_source_enum_proc_t cb, void *param)
+{
+	auto set = media_snapshot();
+	if (!set)
+		return;
+	for (const MediaItem &item : set->items)
+		cb(source_, item.source, param);
 }
 
 // ---------------------------------------------------------------------------
@@ -959,6 +1297,9 @@ static obs_properties_t *get_properties(void *data)
 	p = obs_properties_add_int(props, "transition_ms", obs_module_text("Prop.TransitionMs"), 0, 10000, 50);
 	obs_property_int_set_suffix(p, " ms");
 
+	p = obs_properties_add_bool(props, "media_autoplay", obs_module_text("Prop.MediaAutoplay"));
+	obs_property_set_long_description(p, obs_module_text("Prop.MediaAutoplay.Help"));
+
 	obs_properties_add_button(props, "apply_all", obs_module_text("Prop.ApplyAll"),
 				  [](obs_properties_t *, obs_property_t *, void *d) {
 					  // Drop per-slide overrides so every slide uses the default.
@@ -999,6 +1340,7 @@ static void get_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "sizing", "fit");
 	obs_data_set_default_string(settings, "transition", "fade");
 	obs_data_set_default_int(settings, "transition_ms", 500);
+	obs_data_set_default_bool(settings, "media_autoplay", true);
 }
 
 void OfficeSource::register_source()
@@ -1006,9 +1348,21 @@ void OfficeSource::register_source()
 	obs_source_info info = {};
 	info.id = kSourceId;
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	// TODO(P3): add OBS_SOURCE_AUDIO once embedded media audio is routed.
+	// AUDIO + COMPOSITE: embedded slide media plays through private child
+	// media sources whose audio is mixed in audio_render.
 	// INTERACTION: right-click > Interact gives mouse wheel and arrow keys.
-	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_INTERACTION;
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_COMPOSITE |
+			    OBS_SOURCE_INTERACTION;
+	info.audio_render = [](void *data, uint64_t *ts_out, struct obs_source_audio_mix *audio_output,
+			       uint32_t mixers, size_t channels, size_t sample_rate) {
+		return static_cast<OfficeSource *>(data)->audio_render(ts_out, audio_output, mixers, channels,
+								       sample_rate);
+	};
+	info.enum_active_sources = [](void *data, obs_source_enum_proc_t cb, void *param) {
+		static_cast<OfficeSource *>(data)->enum_active(cb, param);
+	};
+	info.show = [](void *data) { static_cast<OfficeSource *>(data)->show(); };
+	info.hide = [](void *data) { static_cast<OfficeSource *>(data)->hide(); };
 	info.mouse_wheel = [](void *data, const struct obs_mouse_event *, int x_delta, int y_delta) {
 		(void)x_delta;
 		auto *self = static_cast<OfficeSource *>(data);

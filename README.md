@@ -37,17 +37,27 @@ What works in this build:
   file changes, so reopening is instant. Files opened with a password are
   never cached.
 
-Not yet: embedded video/audio (static export only), password prompt (encrypted
-files show a message), macOS Office backend.
+- **Embedded media** (.pptx, paged mode): videos and sounds inserted in the
+  deck are extracted (miniz) and played by OBS's own media source, drawn at
+  the shape's place on the slide. Sound goes to this source's mixer channel.
+  Media starts when its slide appears (turn off "Play embedded video/audio" to
+  start it yourself) and stops when you leave the slide. Play/Pause and
+  Restart are in the dock and as hotkeys.
+- **Per-slide transitions**: the dock's "Into this slide" row sets Cut/Fade/
+  Fade to black and the duration for the current slide; "Default" follows the
+  source setting. Stored in the OBS source settings, never in the file.
+
+Not yet: password prompt (encrypted files show a message), macOS Office
+backend, media in legacy .ppt files.
 
 ## Roadmap
 
 | Phase | Scope |
 |---|---|
 | P0 | Scaffold, source type, render pipeline, dock (done) |
-| P1 | PDF via PDFium: paged rendering done; browser-like scroll + zoom next |
-| P2 | Windows Office backend via COM + PDF export (this build) |
-| P3 | Embedded video/audio, per-slide transitions UI in the dock |
+| P1 | PDF via PDFium, paged + browser-like scroll and zoom (done) |
+| P2 | Windows Office backend via COM + PDF export, picture fallback, cache (done) |
+| P3 | Embedded video/audio, per-slide transitions UI in the dock (built, testing) |
 | P4 | Native file watchers, light text/format overlays, own-password prompt |
 | P5 | macOS Office backend (ScriptingBridge) |
 

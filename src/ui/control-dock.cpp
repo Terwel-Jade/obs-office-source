@@ -12,6 +12,7 @@
 #include <QLabel>
 #include <QPixmap>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -84,11 +85,51 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 	currentView_->setToolTip(QString::fromUtf8(obs_module_text("Dock.ScrollHint")));
 	currentView_->installEventFilter(this);
 
+	// Transition into the current slide: Default follows the source setting.
+	transitionRow_ = new QWidget;
+	slideTransitionCombo_ = new QComboBox;
+	slideTransitionCombo_->addItem(QString::fromUtf8(obs_module_text("Dock.TransitionDefault")), "default");
+	slideTransitionCombo_->addItem(QString::fromUtf8(obs_module_text("Transition.Cut")), "cut");
+	slideTransitionCombo_->addItem(QString::fromUtf8(obs_module_text("Transition.Fade")), "fade");
+	slideTransitionCombo_->addItem(QString::fromUtf8(obs_module_text("Transition.FadeToBlack")), "fade_to_black");
+	slideTransitionCombo_->setToolTip(QString::fromUtf8(obs_module_text("Dock.SlideTransition.Help")));
+	slideTransitionMs_ = new QSpinBox;
+	slideTransitionMs_->setRange(0, 10000);
+	slideTransitionMs_->setSingleStep(50);
+	slideTransitionMs_->setSuffix(" ms");
+	auto *transitionLayout = new QHBoxLayout(transitionRow_);
+	transitionLayout->setContentsMargins(0, 0, 0, 0);
+	transitionLayout->addWidget(new QLabel(QString::fromUtf8(obs_module_text("Dock.SlideTransition"))));
+	transitionLayout->addWidget(slideTransitionCombo_, 1);
+	transitionLayout->addWidget(slideTransitionMs_);
+	transitionRow_->setVisible(false);
+
+	// Embedded video/audio on the current slide.
+	mediaRow_ = new QWidget;
+	mediaLabel_ = new QLabel;
+	mediaPlayPauseButton_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.MediaPlayPause")));
+	mediaRestartButton_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.MediaRestart")));
+	auto *mediaLayout = new QHBoxLayout(mediaRow_);
+	mediaLayout->setContentsMargins(0, 0, 0, 0);
+	mediaLayout->addWidget(mediaLabel_, 1);
+	mediaLayout->addWidget(mediaPlayPauseButton_);
+	mediaLayout->addWidget(mediaRestartButton_);
+	mediaRow_->setVisible(false);
+
 	auto *layout = new QVBoxLayout(this);
 	layout->addWidget(sourceCombo_);
 	layout->addLayout(previews, 1);
 	layout->addLayout(buttons);
 	layout->addWidget(scrollRow_);
+	layout->addWidget(transitionRow_);
+	layout->addWidget(mediaRow_);
+
+	connect(slideTransitionCombo_, &QComboBox::currentIndexChanged, this, [this](int) { applySlideTransition(); });
+	connect(slideTransitionMs_, &QSpinBox::editingFinished, this, [this]() { applySlideTransition(); });
+	connect(mediaPlayPauseButton_, &QPushButton::clicked, this,
+		[this]() { withSource([](OfficeSource *os) { os->media_toggle_pause(); }); });
+	connect(mediaRestartButton_, &QPushButton::clicked, this,
+		[this]() { withSource([](OfficeSource *os) { os->media_restart_current(); }); });
 
 	connect(scrollUpButton_, &QPushButton::clicked, this, [this]() {
 		withSource([](OfficeSource *os) { os->scroll_screens(-0.5); });
@@ -275,6 +316,7 @@ void ControlDock::refreshPreviews()
 	scrollRow_->setVisible(ok && os->scroll_mode());
 	if (ok)
 		zoomLabel_->setText(QString("%1%").arg(os->zoom_percent()));
+	refreshSlideControls(ok ? os : nullptr);
 
 	if (!ok) {
 		pageLabel_->setText("-");
@@ -313,6 +355,60 @@ void destroy_control_dock()
 		return;
 	obs_frontend_remove_dock(kDockId); // OBS owns and deletes the widget
 	g_dock = nullptr;
+}
+
+} // namespace oos
+
+namespace oos {
+
+void ControlDock::refreshSlideControls(OfficeSource *os)
+{
+	const bool paged = os && !os->scroll_mode() && os->page_count() > 0;
+	const int idx = os ? os->current_index() : -1;
+
+	transitionRow_->setVisible(paged && os->supports_transitions());
+	if (paged && !(slideTransitionMs_->hasFocus() && idx == shownSlide_)) {
+		TransitionSpec spec;
+		const bool custom = os->get_slide_transition(idx, spec);
+		if (!custom)
+			spec = os->default_transition();
+		updatingSlideControls_ = true;
+		int ci = 0;
+		if (custom) {
+			const int found = slideTransitionCombo_->findData(QString(transition_to_string(spec.type)));
+			ci = found >= 0 ? found : 0;
+		}
+		slideTransitionCombo_->setCurrentIndex(ci);
+		slideTransitionMs_->setValue((int)spec.duration_ms);
+		slideTransitionMs_->setEnabled(custom && spec.type != TransitionType::Cut);
+		updatingSlideControls_ = false;
+	}
+	shownSlide_ = idx;
+
+	const int media = paged ? os->media_count(idx) : 0;
+	mediaRow_->setVisible(media > 0);
+	if (media > 0)
+		mediaLabel_->setText(QString::fromUtf8(obs_module_text("Dock.MediaCount")).arg(media));
+}
+
+void ControlDock::applySlideTransition()
+{
+	if (updatingSlideControls_)
+		return;
+	const QString type = slideTransitionCombo_->currentData().toString();
+	const int ms = slideTransitionMs_->value();
+	withSource([&](OfficeSource *os) {
+		const int idx = os->current_index();
+		if (type == "default") {
+			os->set_slide_transition(idx, nullptr);
+		} else {
+			TransitionSpec spec;
+			spec.type = transition_from_string(type.toUtf8().constData());
+			spec.duration_ms = (uint32_t)ms;
+			os->set_slide_transition(idx, &spec);
+		}
+		refreshSlideControls(os);
+	});
 }
 
 } // namespace oos

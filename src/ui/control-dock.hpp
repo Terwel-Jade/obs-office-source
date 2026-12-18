@@ -10,6 +10,7 @@
 class QComboBox;
 class QLabel;
 class QPushButton;
+class QSpinBox;
 class QTimer;
 
 namespace oos {
@@ -36,6 +37,8 @@ private:
 	void setPreview(QLabel *label, obs_source_t *source, int index);
 	bool eventFilter(QObject *watched, QEvent *event) override;
 	template<typename F> void withSource(F fn);
+	void refreshSlideControls(class OfficeSource *os);
+	void applySlideTransition();
 
 	static void onSlideChanged(void *data, calldata_t *cd);
 
@@ -53,6 +56,16 @@ private:
 	QPushButton *zoomOutButton_;
 	QPushButton *zoomInButton_;
 	QLabel *zoomLabel_;
+	// Per-slide transition ("into this slide") and embedded media controls.
+	QWidget *transitionRow_;
+	QComboBox *slideTransitionCombo_;
+	QSpinBox *slideTransitionMs_;
+	QWidget *mediaRow_;
+	QLabel *mediaLabel_;
+	QPushButton *mediaPlayPauseButton_;
+	QPushButton *mediaRestartButton_;
+	int shownSlide_ = -1;
+	bool updatingSlideControls_ = false;
 	QTimer *timer_;
 	obs_weak_source_t *weakSource_ = nullptr;
 };

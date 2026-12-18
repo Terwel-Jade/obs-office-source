@@ -9,6 +9,7 @@
 #pragma once
 
 #include "document/document.hpp"
+#include "document/pptx-media.hpp"
 #include "render/layout.hpp"
 #include "render/transition.hpp"
 #include "util/file-watcher.hpp"
@@ -72,6 +73,24 @@ public:
 
 	obs_source_t *source() const { return source_; }
 
+	// Per-slide transitions ("transition into slide N"). get returns false
+	// when the slide uses the source's default. set(nullptr) clears it.
+	bool get_slide_transition(int index, TransitionSpec &out) const;
+	void set_slide_transition(int index, const TransitionSpec *spec);
+	TransitionSpec default_transition() const;
+	bool supports_transitions() const { return doc_supports_transitions_.load(); }
+
+	// Embedded media (paged .pptx). Video is drawn over the slide picture
+	// at the shape's position; audio is mixed into this source's audio.
+	int media_count(int page) const;
+	void media_toggle_pause(); // pause/resume the current slide's media
+	void media_restart_current();
+	void show();
+	void hide();
+	bool audio_render(uint64_t *ts_out, struct obs_source_audio_mix *audio_output, uint32_t mixers,
+			  size_t channels, size_t sample_rate);
+	void enum_active(obs_source_enum_proc_t cb, void *param);
+
 private:
 	struct Job {
 		enum class Type { Open, Relayout, Render, RenderTile, Quit } type;
@@ -93,6 +112,26 @@ private:
 	TransitionSpec transition_for(int index);
 	void emit_slide_changed();
 	void free_textures();
+
+	// Media (worker creates/destroys children; others take snapshots).
+	struct MediaItem {
+		obs_source_t *source = nullptr; // private ffmpeg_source
+		int page = 0;
+		SlideMedia info;
+	};
+	struct MediaSet {
+		uint64_t doc_gen = 0;
+		std::vector<MediaItem> items;
+	};
+	std::shared_ptr<MediaSet> media_snapshot() const;
+	void load_media(const std::string &path, int page_count, uint64_t doc_gen); // worker
+	void clear_media(); // worker / destructor
+	void sync_media(int page, bool restart); // any thread
+	void render_media(uint32_t tex_w, uint32_t tex_h, uint32_t cw, uint32_t ch); // graphics
+
+	mutable std::mutex media_mutex_;
+	std::shared_ptr<MediaSet> media_;
+	std::atomic<bool> media_autoplay_{true};
 
 	obs_source_t *source_;
 
