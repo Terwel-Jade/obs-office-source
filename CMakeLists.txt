@@ -9,7 +9,11 @@ option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" ON)
 option(ENABLE_QT "Use Qt functionality" ON)
 # PDFium is on by default on Windows and macOS (Office export renders through it).
 set(_pdfium_default ON)
-option(ENABLE_PDFIUM "Build the PDFium-based PDF backend (downloads PDFium pinned in buildspec.json)" ${_pdfium_default})
+option(
+  ENABLE_PDFIUM
+  "Build the PDFium-based PDF backend (downloads PDFium pinned in buildspec.json)"
+  ${_pdfium_default}
+)
 option(OOS_BUILD_TESTS "Build layout-test, the self-check for the scroll layout maths" OFF)
 
 if(OS_LINUX)
@@ -36,7 +40,10 @@ target_compile_options(
   ${CMAKE_PROJECT_NAME}
   PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header -Wno-comma>
 )
-set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
+set_target_properties(
+  ${CMAKE_PROJECT_NAME}
+  PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON
+)
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE src third_party/miniz)
 # Vendored third-party C: don't let its warnings fail the build.
@@ -146,7 +153,10 @@ if(ENABLE_PDFIUM)
 
   find_path(PDFIUM_INCLUDE_DIR fpdfview.h PATHS "${PDFIUM_ROOT_USED}/include" REQUIRED NO_DEFAULT_PATH NO_CACHE)
   find_library(PDFIUM_LIBRARY NAMES pdfium pdfium.dll PATHS "${PDFIUM_ROOT_USED}/lib" REQUIRED NO_DEFAULT_PATH NO_CACHE)
-  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/document/pdf/pdfium-document.cpp src/document/pdf/pdfium-document.hpp)
+  target_sources(
+    ${CMAKE_PROJECT_NAME}
+    PRIVATE src/document/pdf/pdfium-document.cpp src/document/pdf/pdfium-document.hpp
+  )
   target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${PDFIUM_INCLUDE_DIR}")
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "${PDFIUM_LIBRARY}")
   target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE HAVE_PDFIUM=1)
