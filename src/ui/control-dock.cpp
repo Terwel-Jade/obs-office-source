@@ -164,12 +164,10 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 	connect(mediaRestartButton_, &QPushButton::clicked, this,
 		[this]() { withSource([](OfficeSource *os) { os->media_restart_current(); }); });
 
-	connect(scrollUpButton_, &QPushButton::clicked, this, [this]() {
-		withSource([](OfficeSource *os) { os->scroll_screens(-0.5); });
-	});
-	connect(scrollDownButton_, &QPushButton::clicked, this, [this]() {
-		withSource([](OfficeSource *os) { os->scroll_screens(0.5); });
-	});
+	connect(scrollUpButton_, &QPushButton::clicked, this,
+		[this]() { withSource([](OfficeSource *os) { os->scroll_screens(-0.5); }); });
+	connect(scrollDownButton_, &QPushButton::clicked, this,
+		[this]() { withSource([](OfficeSource *os) { os->scroll_screens(0.5); }); });
 	connect(zoomOutButton_, &QPushButton::clicked, this, [this]() {
 		withSource([](OfficeSource *os) { os->zoom_by(-10); });
 		refreshPreviews();
@@ -335,8 +333,8 @@ void ControlDock::setPreview(QLabel *label, obs_source_t *source, int index)
 	// BGRA in memory == ARGB32 on little-endian (Windows x64, Apple Silicon/Intel).
 	QImage qimg(img.bgra.data(), (int)img.width, (int)img.height, (int)img.width * 4,
 		    QImage::Format_ARGB32_Premultiplied);
-	label->setPixmap(QPixmap::fromImage(
-		qimg.scaled(label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation).copy()));
+	label->setPixmap(
+		QPixmap::fromImage(qimg.scaled(label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation).copy()));
 }
 
 void ControlDock::refreshPreviews()
