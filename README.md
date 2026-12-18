@@ -39,7 +39,7 @@ What works in this build:
 
 - **Embedded media** (.pptx, paged mode): videos and sounds inserted in the
   deck are extracted (miniz) and played by OBS's own media source, drawn at
-  the shape's place on the slide. Sound plays through the scene's audio (the source has no mixer fader of its own).
+  the shape's place on the slide. Sound comes out on the source's own Audio Mixer channel (volume, mute, monitoring); one media item per slide carries sound at a time.
   Media starts when its slide appears (turn off "Play embedded video/audio" to
   start it yourself) and stops when you leave the slide. Play/Pause and
   Restart are in the dock and as hotkeys.

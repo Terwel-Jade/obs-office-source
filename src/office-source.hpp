@@ -87,8 +87,6 @@ public:
 	void media_restart_current();
 	void show();
 	void hide();
-	bool audio_render(uint64_t *ts_out, struct obs_source_audio_mix *audio_output, uint32_t mixers,
-			  size_t channels, size_t sample_rate);
 	void enum_active(obs_source_enum_proc_t cb, void *param);
 
 private:
@@ -132,6 +130,8 @@ private:
 	mutable std::mutex media_mutex_;
 	std::shared_ptr<MediaSet> media_;
 	std::atomic<bool> media_autoplay_{true};
+	std::atomic<obs_source_t *> audio_owner_{nullptr}; // child whose sound is forwarded
+	static void on_child_audio(void *param, obs_source_t *child, const struct audio_data *data, bool muted);
 
 	obs_source_t *source_;
 

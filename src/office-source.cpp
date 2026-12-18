@@ -929,6 +929,7 @@ void OfficeSource::load_media(const std::string &path, int page_count, uint64_t 
 			}
 			obs_source_media_stop(child); // only plays while its slide is shown
 			obs_source_add_active_child(source_, child);
+			obs_source_add_audio_capture_callback(child, &OfficeSource::on_child_audio, this);
 			MediaItem item;
 			item.source = child;
 			item.page = (int)page;
@@ -955,7 +956,10 @@ void OfficeSource::clear_media()
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 	while (old.use_count() > 1 && std::chrono::steady_clock::now() < deadline)
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	audio_owner_ = nullptr;
 	for (MediaItem &item : old->items) {
+		// After this returns the callback can't run again (same mutex).
+		obs_source_remove_audio_capture_callback(item.source, &OfficeSource::on_child_audio, this);
 		obs_source_media_stop(item.source);
 		obs_source_remove_active_child(source_, item.source);
 		obs_source_release(item.source);
@@ -980,6 +984,12 @@ void OfficeSource::sync_media(int page, bool restart)
 		return;
 	// Media plays only in paged mode, while the source is on Program/Preview.
 	const bool can_play = !effective_scroll_.load() && obs_source_showing(source_);
+	obs_source_t *owner = nullptr;
+	for (const MediaItem &item : set->items) {
+		if (can_play && item.page == page && !owner)
+			owner = item.source;
+	}
+	audio_owner_ = owner;
 	for (const MediaItem &item : set->items) {
 		const obs_media_state st = obs_source_media_get_state(item.source);
 		const bool busy = st == OBS_MEDIA_STATE_PLAYING || st == OBS_MEDIA_STATE_PAUSED ||
@@ -1073,54 +1083,26 @@ void OfficeSource::render_media(uint32_t tex_w, uint32_t tex_h, uint32_t cw, uin
 	}
 }
 
-static inline size_t ns_to_frames(size_t sample_rate, uint64_t ns)
+void OfficeSource::on_child_audio(void *param, obs_source_t *child, const struct audio_data *data, bool muted)
 {
-	return (size_t)((ns / 1000000ULL) * sample_rate / 1000ULL + (ns % 1000000ULL) * sample_rate / 1000000000ULL);
-}
-
-bool OfficeSource::audio_render(uint64_t *ts_out, struct obs_source_audio_mix *audio_output, uint32_t mixers,
-				size_t channels, size_t sample_rate)
-{
-	auto set = media_snapshot();
-	if (!set || set->items.empty())
-		return false;
-
-	uint64_t min_ts = 0;
-	for (const MediaItem &item : set->items) {
-		if (obs_source_audio_pending(item.source))
-			continue;
-		const uint64_t ts = obs_source_get_audio_timestamp(item.source);
-		if (ts && (!min_ts || ts < min_ts))
-			min_ts = ts;
-	}
-	if (!min_ts)
-		return false;
-
-	struct obs_source_audio_mix child;
-	for (const MediaItem &item : set->items) {
-		if (obs_source_audio_pending(item.source))
-			continue;
-		const uint64_t ts = obs_source_get_audio_timestamp(item.source);
-		if (!ts)
-			continue;
-		const size_t pos = ns_to_frames(sample_rate, ts - min_ts);
-		if (pos >= AUDIO_OUTPUT_FRAMES)
-			continue;
-		const size_t count = AUDIO_OUTPUT_FRAMES - pos;
-		obs_source_get_audio_mix(item.source, &child);
-		for (size_t mix = 0; mix < MAX_AUDIO_MIXES; ++mix) {
-			if ((mixers & (1u << mix)) == 0)
-				continue;
-			for (size_t ch = 0; ch < channels; ++ch) {
-				float *out = audio_output->output[mix].data[ch] + pos;
-				const float *in = child.output[mix].data[ch];
-				for (size_t i = 0; i < count; ++i)
-					out[i] += in[i];
-			}
-		}
-	}
-	*ts_out = min_ts;
-	return true;
+	// Runs on the child's decode thread. Re-emit the child's audio as this
+	// source's own audio, so the source gets a normal Audio Mixer channel
+	// (meter, volume, mute, monitoring). One child at a time owns the audio.
+	auto *self = static_cast<OfficeSource *>(param);
+	if (muted || !data || child != self->audio_owner_.load())
+		return;
+	const struct audio_output_info *aoi = audio_output_get_info(obs_get_audio());
+	if (!aoi)
+		return;
+	struct obs_source_audio out = {};
+	for (size_t i = 0; i < MAX_AV_PLANES; ++i)
+		out.data[i] = data->data[i];
+	out.frames = data->frames;
+	out.speakers = aoi->speakers;
+	out.format = aoi->format; // capture callbacks get libobs's output format
+	out.samples_per_sec = aoi->samples_per_sec;
+	out.timestamp = data->timestamp;
+	obs_source_output_audio(self->source_, &out);
 }
 
 void OfficeSource::enum_active(obs_source_enum_proc_t cb, void *param)
@@ -1348,16 +1330,12 @@ void OfficeSource::register_source()
 	obs_source_info info = {};
 	info.id = kSourceId;
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	// COMPOSITE: embedded slide media plays through private child media
-	// sources whose audio is mixed in audio_render. (OBS rejects a source
-	// type that sets both AUDIO and COMPOSITE.)
+	// AUDIO: embedded slide media plays through private child media sources;
+	// their sound is re-emitted as this source's audio (see on_child_audio),
+	// so it has its own Audio Mixer channel. (OBS forbids AUDIO together
+	// with COMPOSITE, so this is not a composite source.)
 	// INTERACTION: right-click > Interact gives mouse wheel and arrow keys.
-	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_COMPOSITE | OBS_SOURCE_INTERACTION;
-	info.audio_render = [](void *data, uint64_t *ts_out, struct obs_source_audio_mix *audio_output,
-			       uint32_t mixers, size_t channels, size_t sample_rate) {
-		return static_cast<OfficeSource *>(data)->audio_render(ts_out, audio_output, mixers, channels,
-								       sample_rate);
-	};
+	info.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_INTERACTION;
 	info.enum_active_sources = [](void *data, obs_source_enum_proc_t cb, void *param) {
 		static_cast<OfficeSource *>(data)->enum_active(cb, param);
 	};
