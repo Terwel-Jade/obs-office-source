@@ -379,14 +379,15 @@ void create_control_dock()
 		return;
 	auto *main = static_cast<QWidget *>(obs_frontend_get_main_window());
 	g_dock = new ControlDock(main);
-	// obs_frontend_add_dock_by_id needs OBS 30.0+.
+	// obs_frontend_add_dock_by_id needs OBS 30.0+. Called from obs_module_load,
+	// before OBS restores the saved dock layout, so the dock keeps its place.
 	if (!obs_frontend_add_dock_by_id(kDockId, obs_module_text("Dock.Title"), g_dock)) {
 		delete g_dock;
 		g_dock = nullptr;
 	}
 }
 
-void destroy_control_dock()
+void shutdown_control_dock()
 {
 	// Close the overlay editors and thumbnail windows while OBS is still up
 	// (they hold weak references to sources).
@@ -394,10 +395,17 @@ void destroy_control_dock()
 		if (qobject_cast<OverlayDialog *>(w) || qobject_cast<ThumbnailWindow *>(w))
 			delete w;
 	}
-	if (!g_dock)
-		return;
-	obs_frontend_remove_dock(kDockId); // OBS owns and deletes the widget
-	g_dock = nullptr;
+	// The dock itself stays registered so OBS saves (and next time restores)
+	// its place and visibility; OBS deletes the widget with the main window.
+	// Only drop everything that refers to sources.
+	if (g_dock)
+		g_dock->detach();
+}
+
+void ControlDock::detach()
+{
+	timer_->stop();
+	disconnectSignals();
 }
 
 } // namespace oos

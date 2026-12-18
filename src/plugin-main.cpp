@@ -33,11 +33,8 @@ MODULE_EXPORT const char *obs_module_description(void)
 
 static void on_frontend_event(enum obs_frontend_event event, void *)
 {
-	// The dock needs the main window, which exists once OBS has finished loading.
-	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
-		oos::create_control_dock();
-	} else if (event == OBS_FRONTEND_EVENT_EXIT) {
-		oos::destroy_control_dock();
+	if (event == OBS_FRONTEND_EVENT_EXIT) {
+		oos::shutdown_control_dock();
 		oos::unload_effects();
 	}
 }
@@ -45,6 +42,10 @@ static void on_frontend_event(enum obs_frontend_event event, void *)
 bool obs_module_load(void)
 {
 	oos::OfficeSource::register_source();
+	// Add the dock now, during module load: OBS restores the saved dock
+	// layout after modules load, so a dock added later (e.g. on
+	// FINISHED_LOADING) loses its position and visibility on every restart.
+	oos::create_control_dock();
 	obs_frontend_add_event_callback(on_frontend_event, nullptr);
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;

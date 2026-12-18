@@ -21,6 +21,7 @@ class ControlDock : public QWidget {
 public:
 	explicit ControlDock(QWidget *parent = nullptr);
 	~ControlDock() override;
+	void detach(); // stop polling and drop source references (OBS is exiting)
 
 public slots:
 	void refreshSourceList();
@@ -74,6 +75,6 @@ private:
 };
 
 void create_control_dock();
-void destroy_control_dock();
+void shutdown_control_dock(); // on OBS exit
 
 } // namespace oos
