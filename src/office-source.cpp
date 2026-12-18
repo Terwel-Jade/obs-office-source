@@ -503,6 +503,21 @@ bool OfficeSource::copy_page_image(int index, PageImage &out)
 	return false;
 }
 
+bool OfficeSource::copy_thumbnail(int index, PageImage &out)
+{
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		auto it = thumbs_.find(index);
+		if (it != thumbs_.end()) {
+			out = it->second;
+			return true;
+		}
+	}
+	if (index >= 0 && index < page_count_.load())
+		post({Job::Type::Thumb, index});
+	return false;
+}
+
 // ---------------------------------------------------------------------------
 // Worker thread
 
@@ -513,7 +528,7 @@ void OfficeSource::post(Job job)
 		for (const Job &j : jobs_) {
 			if (j.type != job.type)
 				continue;
-			if (job.type == Job::Type::Render && j.index == job.index)
+			if ((job.type == Job::Type::Render || job.type == Job::Type::Thumb) && j.index == job.index)
 				return;
 			if (job.type == Job::Type::RenderTile && j.index == job.index && j.row == job.row &&
 			    j.strip_gen == job.strip_gen)
@@ -521,10 +536,16 @@ void OfficeSource::post(Job job)
 			if (job.type == Job::Type::Relayout || job.type == Job::Type::Overlays)
 				return;
 		}
-		if (job.type == Job::Type::Quit)
+		if (job.type == Job::Type::Quit) {
 			jobs_.push_front(job);
-		else
+		} else if (job.type == Job::Type::Thumb) {
 			jobs_.push_back(job);
+		} else {
+			// Thumbnails are background work: everything else goes ahead of them.
+			auto it = std::find_if(jobs_.begin(), jobs_.end(),
+					       [](const Job &j) { return j.type == Job::Type::Thumb; });
+			jobs_.insert(it, job);
+		}
 	}
 	job_cv_.notify_one();
 }
@@ -573,6 +594,9 @@ void OfficeSource::worker_loop()
 		case Job::Type::Overlays:
 			do_render_overlays();
 			break;
+		case Job::Type::Thumb:
+			do_render_thumb(job.index);
+			break;
 		default:
 			do_render(job.index);
 			break;
@@ -604,6 +628,7 @@ void OfficeSource::do_open()
 		std::lock_guard<std::mutex> lock(cache_mutex_);
 		cache_.clear();
 		tile_cache_.clear();
+		thumbs_.clear();
 	}
 	++doc_gen_;
 	page_sizes_.clear();
@@ -763,6 +788,26 @@ void OfficeSource::do_render_tile(const Job &job)
 	tile.strip_gen = job.strip_gen;
 	std::lock_guard<std::mutex> lock(cache_mutex_);
 	tile_cache_[key] = std::move(tile);
+}
+
+void OfficeSource::do_render_thumb(int index)
+{
+	if (!doc_ || index < 0 || index >= doc_->page_count())
+		return;
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		if (thumbs_.count(index))
+			return;
+	}
+	double pw = 0, ph = 0;
+	if (!doc_->page_size(index, pw, ph))
+		return;
+	const PixelSize size = scaled_page_size(pw, ph, kThumbWidth, kThumbHeight, SizingMode::Fit);
+	PageImage img;
+	if (!doc_->render_page(index, size.width, size.height, img))
+		return;
+	std::lock_guard<std::mutex> lock(cache_mutex_);
+	thumbs_[index] = std::move(img);
 }
 
 void OfficeSource::do_render(int index)

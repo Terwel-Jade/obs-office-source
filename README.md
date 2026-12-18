@@ -59,6 +59,10 @@ What works in this build:
   collection only, never in the file. "Hide overlays" in the dock or the
   Show/hide hotkey toggles them live.
 
+- **All slides window** (dock > All slides...): a separate window with
+  numbered thumbnails of every slide/page, like a slide sorter. Click to
+  select, double-click or Enter to go there; the slide on air is highlighted.
+
 Not yet: macOS Office backend, media in legacy .ppt files.
 
 ## Roadmap

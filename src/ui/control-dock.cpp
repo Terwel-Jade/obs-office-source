@@ -3,10 +3,12 @@
 #include "office-source.hpp"
 #include "source-registry.hpp"
 #include "ui/overlay-dialog.hpp"
+#include "ui/thumbnail-window.hpp"
 
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 
+#include <QApplication>
 #include <QComboBox>
 #include <QHBoxLayout>
 #include <QImage>
@@ -121,7 +123,10 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 	overlaysButton_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.Overlays")));
 	overlaysToggle_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.OverlaysHide")));
 	overlaysToggle_->setCheckable(true);
+	thumbsButton_ = new QPushButton(QString::fromUtf8(obs_module_text("Dock.AllSlides")));
+	thumbsButton_->setToolTip(QString::fromUtf8(obs_module_text("Dock.AllSlides.Help")));
 	auto *overlayRow = new QHBoxLayout;
+	overlayRow->addWidget(thumbsButton_, 1);
 	overlayRow->addWidget(overlaysButton_, 1);
 	overlayRow->addWidget(overlaysToggle_);
 
@@ -140,6 +145,11 @@ ControlDock::ControlDock(QWidget *parent) : QWidget(parent)
 			auto *dlg = new OverlayDialog(s, window());
 			dlg->show();
 		}
+		obs_source_release(s);
+	});
+	connect(thumbsButton_, &QPushButton::clicked, this, [this]() {
+		obs_source_t *s = selectedSource();
+		ThumbnailWindow::showFor(s, window());
 		obs_source_release(s);
 	});
 	connect(overlaysToggle_, &QPushButton::clicked, this, [this]() {
@@ -337,6 +347,7 @@ void ControlDock::refreshPreviews()
 	for (QPushButton *b : {firstButton_, prevButton_, nextButton_, lastButton_})
 		b->setEnabled(ok && os->page_count() > 0);
 	overlaysButton_->setEnabled(ok);
+	thumbsButton_->setEnabled(ok && os->page_count() > 0);
 	overlaysToggle_->setEnabled(ok);
 	overlaysToggle_->setChecked(ok && os->overlays_hidden());
 	scrollRow_->setVisible(ok && os->scroll_mode());
@@ -377,6 +388,12 @@ void create_control_dock()
 
 void destroy_control_dock()
 {
+	// Close the overlay editors and thumbnail windows while OBS is still up
+	// (they hold weak references to sources).
+	for (QWidget *w : QApplication::topLevelWidgets()) {
+		if (qobject_cast<OverlayDialog *>(w) || qobject_cast<ThumbnailWindow *>(w))
+			delete w;
+	}
 	if (!g_dock)
 		return;
 	obs_frontend_remove_dock(kDockId); // OBS owns and deletes the widget

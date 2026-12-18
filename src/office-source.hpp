@@ -74,6 +74,12 @@ public:
 	// For the dock's previews. Returns false if the page is not rendered yet
 	// (a render is queued in that case).
 	bool copy_page_image(int index, PageImage &out);
+	// Small picture of any page for the thumbnail grid (fits kThumbWidth x
+	// kThumbHeight). False while it is still rendering in the background.
+	static constexpr uint32_t kThumbWidth = 320;
+	static constexpr uint32_t kThumbHeight = 180;
+	bool copy_thumbnail(int index, PageImage &out);
+	uint64_t document_generation() const { return doc_gen_.load(); }
 
 	obs_source_t *source() const { return source_; }
 
@@ -101,7 +107,7 @@ public:
 
 private:
 	struct Job {
-		enum class Type { Open, Relayout, Render, RenderTile, Overlays, Quit } type;
+		enum class Type { Open, Relayout, Render, RenderTile, Overlays, Thumb, Quit } type;
 		int index = 0; // page
 		int row = 0;   // tile row (RenderTile)
 		uint64_t strip_gen = 0;
@@ -121,6 +127,7 @@ private:
 	void emit_slide_changed();
 	void free_textures();
 	void do_render_overlays(); // worker
+	void do_render_thumb(int index); // worker
 	void tick_overlays();      // graphics
 	void draw_overlays(int index, uint32_t cw, uint32_t ch);
 	void free_overlay_textures();
@@ -199,6 +206,7 @@ private:
 	};
 	std::mutex cache_mutex_;
 	std::map<int, CachedPage> cache_;
+	std::map<int, PageImage> thumbs_; // under cache_mutex_, cleared on (re)open
 	std::atomic<uint64_t> doc_gen_{0}; // bumps on every (re)open
 	std::atomic<bool> opening_{false}; // keep the old page on screen while reloading
 	struct OverlayImage {

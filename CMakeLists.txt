@@ -76,6 +76,8 @@ target_sources(
     src/ui/office-check.hpp
     src/ui/overlay-dialog.cpp
     src/ui/overlay-dialog.hpp
+    src/ui/thumbnail-window.cpp
+    src/ui/thumbnail-window.hpp
 )
 
 # --- Platform Office backends -------------------------------------------------
