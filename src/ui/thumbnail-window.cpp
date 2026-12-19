@@ -32,11 +32,10 @@ static QString T(const char *key)
 // One window per source, so the button raises it instead of stacking copies.
 static std::map<obs_weak_source_t *, ThumbnailWindow *> g_windows;
 
-static const QColor kCurrentColor(255, 140, 40); // frame + tag on the slide that is live
+static const QColor kCurrentColor(255, 140, 40); // frame around the current slide
 
-// Draws the normal item, then a thick frame around the live slide's picture
-// and a "Live" tag in its corner, so it stands out even while another slide
-// is selected.
+// Draws the normal item, then a thick frame around the current slide's
+// picture, so it stands out even while another slide is selected.
 class CurrentSlideDelegate : public QStyledItemDelegate {
 public:
 	CurrentSlideDelegate(const int *current, QObject *parent) : QStyledItemDelegate(parent), current_(current) {}
@@ -62,17 +61,6 @@ public:
 		p->setBrush(Qt::NoBrush);
 		p->drawRoundedRect(frame, 4, 4);
 
-		const QString tag = QString::fromUtf8(obs_module_text("Thumbs.Live"));
-		QFont f = option.font;
-		f.setBold(true);
-		p->setFont(f);
-		const QFontMetrics fm(f);
-		QRect badge(frame.x() + 6, frame.y() + 6, fm.horizontalAdvance(tag) + 12, fm.height() + 4);
-		p->setPen(Qt::NoPen);
-		p->setBrush(kCurrentColor);
-		p->drawRoundedRect(badge, 3, 3);
-		p->setPen(QColor(0, 0, 0));
-		p->drawText(badge, Qt::AlignCenter, tag);
 		p->restore();
 	}
 
