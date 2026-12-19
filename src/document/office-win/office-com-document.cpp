@@ -1,6 +1,7 @@
 #include "document/office-win/office-com-document.hpp"
 #include "document/office-win/com-helpers.hpp"
 #include "document/office-win/image-sequence-document.hpp"
+#include "document/ooxml-readonly.hpp"
 
 #ifdef HAVE_PDFIUM
 #include "document/pdf/pdfium-document.hpp"
@@ -557,6 +558,15 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	if (!copied)
 		obs_log(LOG_WARNING, "Could not copy the file to the temp folder (error %lu); opening it read-only in place",
 			GetLastError());
+	if (copied && pw.empty()) {
+		// Same as clicking "Read Only" at a "password to modify" prompt.
+		SetFileAttributesW(copy.c_str(), FILE_ATTRIBUTE_NORMAL);
+		std::string strip_error;
+		if (strip_modify_protection(narrow(copy), strip_error))
+			obs_log(LOG_INFO, "File has a password to modify; opening it read-only");
+		else if (!strip_error.empty())
+			obs_log(LOG_WARNING, "Read-only preparation failed: %s", strip_error.c_str());
+	}
 	const std::wstring open_path = copied ? copy : src;
 	obs_log(LOG_INFO, "Exporting '%s' with Microsoft %s", path.c_str(), app_for_kind(kind_));
 	const ULONGLONG t0 = GetTickCount64();

@@ -1,4 +1,5 @@
 #include "document/office-mac/office-mac-document.hpp"
+#include "document/ooxml-readonly.hpp"
 
 #ifdef HAVE_PDFIUM
 #include "document/pdf/pdfium-document.hpp"
@@ -202,32 +203,67 @@ ScriptResult run_osascript(const std::string &script, const std::vector<std::str
 // end only if the script launched it and nothing else is open. Paths are
 // tried as POSIX first, then HFS, because Office dictionaries vary by version.
 const char *kPowerPointScript = R"AS(
+on pdfWritten(p)
+	try
+		do shell script "test -s " & quoted form of p
+		return true
+	on error
+		return false
+	end try
+end pdfWritten
+
 on run argv
 	set srcPath to item 1 of argv
 	set pdfPath to item 2 of argv
 	set copyName to item 4 of argv
+	-- "oos-" + 16 hex digits: unique, and still matches if PowerPoint
+	-- decorates the window name (e.g. "[Read-Only]").
+	set prefix to text 1 thru 20 of copyName
 	set wasRunning to application id "com.microsoft.Powerpoint" is running
-	tell application id "com.microsoft.Powerpoint"
-		open (POSIX file srcPath)
-		set pres to missing value
-		repeat 120 times
+	set saveErr to ""
+	with timeout of 600 seconds
+		tell application id "com.microsoft.Powerpoint"
+			open (POSIX file srcPath)
+			set pres to missing value
+			repeat 120 times
+				try
+					repeat with p in presentations
+						if (name of p as text) contains prefix then
+							set pres to contents of p
+							exit repeat
+						end if
+					end repeat
+				end try
+				if pres is not missing value then exit repeat
+				delay 0.25
+			end repeat
+			if pres is missing value then error "PowerPoint did not open the file"
 			try
-				set pres to presentation copyName
-				exit repeat
+				save pres in (POSIX file pdfPath) as save as PDF
+			on error e1
+				set saveErr to e1
 			end try
-			delay 0.25
-		end repeat
-		if pres is missing value then error "PowerPoint did not open the file"
-		try
-			save pres in (POSIX file pdfPath) as save as PDF
-		on error errMsg
-			close pres saving no
-			error errMsg
-		end try
-		close pres saving no
-		if not wasRunning and (count of presentations) is 0 then quit
-	end tell
-	return "ok"
+			if not (my pdfWritten(pdfPath)) then
+				try
+					save pres in pdfPath as save as PDF
+					set saveErr to ""
+				on error e2
+					if saveErr is "" then
+						set saveErr to e2
+					else
+						set saveErr to saveErr & " / " & e2
+					end if
+				end try
+			end if
+			try
+				close pres saving no
+			end try
+			if not wasRunning and (count of presentations) is 0 then quit
+		end tell
+	end timeout
+	if my pdfWritten(pdfPath) then return "ok"
+	if saveErr is "" then error "PowerPoint finished but did not write the PDF"
+	error saveErr
 end run
 )AS";
 
@@ -341,7 +377,10 @@ std::string friendly_error(DocKind kind, const ScriptResult &r)
 	    r.err.find("not allowed") != std::string::npos)
 		return "OBS is not allowed to control " + app +
 		       ". Allow it in System Settings > Privacy & Security > Automation, then reload the source.";
-	return app + " could not export the file: " + (r.err.empty() ? std::string("unknown error") : r.err);
+	if (r.err.empty())
+		return app + (r.ok ? " finished but did not write the exported PDF."
+				   : " stopped without saying why (it may have been closed or asked a question).");
+	return app + " could not export the file: " + r.err;
 }
 
 } // namespace
@@ -416,6 +455,18 @@ OpenResult OfficeMacDocument::open(const std::string &path, const std::string &p
 		return r;
 	}
 
+	if (password.empty() && !encrypted) {
+		// Same as clicking "Read Only" at a "password to modify" prompt, which
+		// PowerPoint for Mac's scripting can't do itself.
+		fs::permissions(copy, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::add, ec);
+		ec.clear();
+		std::string strip_error;
+		if (strip_modify_protection(copy.u8string(), strip_error))
+			obs_log(LOG_INFO, "File has a password to modify; opening it read-only");
+		else if (!strip_error.empty())
+			obs_log(LOG_WARNING, "Read-only preparation failed: %s", strip_error.c_str());
+	}
+
 	obs_log(LOG_INFO, "Exporting '%s' with Microsoft %s", path.c_str(), app_for_kind(kind_));
 	const auto t0 = std::chrono::steady_clock::now();
 	const ScriptResult sr =
@@ -428,6 +479,8 @@ OpenResult OfficeMacDocument::open(const std::string &path, const std::string &p
 			r.needs_password = true; // missing or wrong password
 		r.error = friendly_error(kind_, sr);
 		obs_log(LOG_WARNING, "%s", r.error.c_str());
+		obs_log(LOG_WARNING, "osascript ok=%d timed_out=%d stdout='%s' stderr='%s'", sr.ok ? 1 : 0,
+			sr.timed_out ? 1 : 0, sr.out.c_str(), sr.err.c_str());
 		return r;
 	}
 	obs_log(LOG_INFO, "Export finished in %lld ms",

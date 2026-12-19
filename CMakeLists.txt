@@ -69,6 +69,8 @@ target_sources(
     src/document/placeholder-document.hpp
     src/document/pptx-media.cpp
     src/document/pptx-media.hpp
+    src/document/ooxml-readonly.cpp
+    src/document/ooxml-readonly.hpp
     third_party/miniz/miniz.c
     third_party/miniz/miniz.h
     src/util/file-watcher.cpp
