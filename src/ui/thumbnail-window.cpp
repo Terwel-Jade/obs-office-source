@@ -5,6 +5,7 @@
 
 #include <obs-module.h>
 
+#include <QApplication>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QKeyEvent>
@@ -13,6 +14,8 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QSlider>
+#include <QStyle>
+#include <QStyledItemDelegate>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -29,7 +32,53 @@ static QString T(const char *key)
 // One window per source, so the button raises it instead of stacking copies.
 static std::map<obs_weak_source_t *, ThumbnailWindow *> g_windows;
 
-static const QColor kCurrentColor(255, 160, 120); // like PowerPoint's current-slide frame
+static const QColor kCurrentColor(255, 140, 40); // frame + tag on the slide that is live
+
+// Draws the normal item, then a thick frame around the live slide's picture
+// and a "Live" tag in its corner, so it stands out even while another slide
+// is selected.
+class CurrentSlideDelegate : public QStyledItemDelegate {
+public:
+	CurrentSlideDelegate(const int *current, QObject *parent) : QStyledItemDelegate(parent), current_(current) {}
+
+	void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+	{
+		QStyledItemDelegate::paint(p, option, index);
+		if (index.row() != *current_)
+			return;
+
+		QStyleOptionViewItem opt(option);
+		initStyleOption(&opt, index);
+		const QWidget *w = opt.widget;
+		QStyle *style = w ? w->style() : QApplication::style();
+		QRect frame = style->subElementRect(QStyle::SE_ItemViewItemDecoration, &opt, w);
+		frame.adjust(-3, -3, 3, 3);
+
+		p->save();
+		p->setRenderHint(QPainter::Antialiasing);
+		QPen pen(kCurrentColor);
+		pen.setWidth(4);
+		p->setPen(pen);
+		p->setBrush(Qt::NoBrush);
+		p->drawRoundedRect(frame, 4, 4);
+
+		const QString tag = QString::fromUtf8(obs_module_text("Thumbs.Live"));
+		QFont f = option.font;
+		f.setBold(true);
+		p->setFont(f);
+		const QFontMetrics fm(f);
+		QRect badge(frame.x() + 6, frame.y() + 6, fm.horizontalAdvance(tag) + 12, fm.height() + 4);
+		p->setPen(Qt::NoPen);
+		p->setBrush(kCurrentColor);
+		p->drawRoundedRect(badge, 3, 3);
+		p->setPen(QColor(0, 0, 0));
+		p->drawText(badge, Qt::AlignCenter, tag);
+		p->restore();
+	}
+
+private:
+	const int *current_;
+};
 
 static QPixmap blank_thumb()
 {
@@ -91,6 +140,7 @@ ThumbnailWindow::ThumbnailWindow(obs_source_t *source, QWidget *parent) : QWidge
 	list_->setSpacing(8);
 	list_->setStyleSheet("QListWidget { background: #0b0b0b; color: #ddd; }"
 			     "QListWidget::item:selected { background: #3a6ea5; color: #fff; }");
+	list_->setItemDelegate(new CurrentSlideDelegate(&current_, list_));
 	list_->installEventFilter(this);
 
 	auto *top = new QHBoxLayout;
@@ -204,16 +254,14 @@ void ThumbnailWindow::refresh()
 
 	const int cur = os->current_index();
 	if (cur != current_) {
-		if (current_ >= 0 && current_ < list_->count()) {
-			list_->item(current_)->setBackground(QBrush());
-			list_->item(current_)->setForeground(QBrush());
-		}
+		const int old = current_;
+		current_ = cur;
+		if (old >= 0 && old < list_->count())
+			list_->update(list_->model()->index(old, 0));
 		if (cur >= 0 && cur < list_->count()) {
-			list_->item(cur)->setBackground(kCurrentColor);
-			list_->item(cur)->setForeground(QColor(0, 0, 0));
+			list_->update(list_->model()->index(cur, 0));
 			list_->scrollToItem(list_->item(cur));
 		}
-		current_ = cur;
 	}
 	header_->setText(count > 0 ? T("Thumbs.Header").arg(cur + 1).arg(count) : T("Thumbs.Empty"));
 	obs_source_release(src);
