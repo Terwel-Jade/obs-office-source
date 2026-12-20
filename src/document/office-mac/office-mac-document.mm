@@ -298,6 +298,24 @@ on run argv
 end run
 )AS";
 
+        // Closes private copies left open by earlier loads that failed.
+        const char *kPptCloseStaleScript = R"AS(
+on run argv
+	set closed to 0
+	tell application id "com.microsoft.Powerpoint"
+		repeat with p in (get presentations)
+			if (name of p as text) starts with "oos-" then
+				ignoring application responses
+					close p saving no
+				end ignoring
+				set closed to closed + 1
+			end if
+		end repeat
+	end tell
+	return closed as text
+end run
+)AS";
+
         // Every script gets: 1 source copy (POSIX path), 2 output PDF (POSIX path),
         // 3 password ("" = none), 4 file name of the copy, 5 folder for slide
         // pictures and 6 progress file (PowerPoint only). The app is quit at the
@@ -395,7 +413,8 @@ on run argv
 	set copyName to item 4 of argv
 	set slidesPath to item 5 of argv
 	set statusPath to item 6 of argv
-	set prefix to text 1 thru 20 of copyName
+	-- File name without its extension ("oos-<key>-<n>"; no dots in it).
+	set prefix to text 1 thru ((offset of "." in copyName) - 1) of copyName
 	set saveErr to ""
 	set outcome to ""
 	tell application id "com.microsoft.Powerpoint"
@@ -649,10 +668,16 @@ end run
                                             std::string &last_step)
         {
             ScriptResult r;
-            const std::string prefix = copy_name.substr(0, 20);  // "oos-" + 16 hex digits
+            const std::string prefix = copy_name.substr(0, copy_name.find('.'));  // "oos-<key>-<n>"
             const bool was_running = powerpoint_running();
 
             last_step = "opening";
+            if (was_running) {
+                const ScriptResult stale = run_osascript(kPptCloseStaleScript, {}, nullptr, 15.0);
+                obs_log(LOG_INFO, "Closed leftover copies in PowerPoint: ok=%d timed_out=%d out='%s' err='%s'",
+                        stale.ok ? 1 : 0, stale.timed_out ? 1 : 0, stale.out.c_str(), stale.err.c_str());
+                [NSThread sleepForTimeInterval:1.0];
+            }
             std::string open_error;
             obs_log(LOG_INFO, "Opening '%s' in PowerPoint (PowerPoint %s running)", copy.u8string().c_str(),
                     was_running ? "already" : "not");
@@ -780,7 +805,12 @@ end run
         // ever sees the copy, so the original is never locked or written.
         const fs::path work = office_work_dir();
         const std::string ext = fs::u8path(path).extension().u8string();
-        const std::string copy_name = "oos-" + key + ext;
+        // Unique per attempt: PowerPoint refuses to open a second file with the
+        // same name as one still open (for example left over from an earlier
+        // failed load) and blocks on a dialog until someone clicks it.
+        const std::string copy_name =
+            "oos-" + key + "-" +
+            std::to_string(std::chrono::system_clock::now().time_since_epoch().count() % 100000000) + ext;
         const fs::path copy = work / copy_name;
         const fs::path pdf = work / ("oos-" + key + ".pdf");
         const fs::path slides = work / ("oos-" + key + "-slides");
