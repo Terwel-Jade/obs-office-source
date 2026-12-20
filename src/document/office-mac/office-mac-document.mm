@@ -289,6 +289,58 @@ on status(p, msg)
 	end try
 end status
 
+on imageCount(d)
+	try
+		return (do shell script "find " & quoted form of d & "* -type f \\( -iname '*.png' -o -iname '*.jpg' \\) 2>/dev/null | wc -l") as integer
+	on error
+		return 0
+	end try
+end imageCount
+
+-- Waits until PowerPoint has written n pictures, or until nothing new has
+-- appeared for a while (30 s before the first one, 60 s after).
+on waitImages(d, n)
+	set lastCount to 0
+	set idle to 0
+	repeat
+		delay 1
+		set c to my imageCount(d)
+		if n > 0 and c >= n then
+			delay 2 -- let the last file finish writing
+			return
+		end if
+		if c > lastCount then
+			set lastCount to c
+			set idle to 0
+		else
+			set idle to idle + 1
+			if lastCount is 0 and idle >= 30 then return
+			if idle >= 60 then return
+		end if
+	end repeat
+end waitImages
+
+-- Waits until file p exists and its size has stopped changing (max 3 min).
+on waitFile(p)
+	set lastSize to -1
+	set stable to 0
+	repeat 180 times
+		delay 1
+		try
+			set sz to (do shell script "stat -f %z " & quoted form of p) as integer
+		on error
+			set sz to -1
+		end try
+		if sz > 0 and sz = lastSize then
+			set stable to stable + 1
+			if stable >= 3 then return
+		else
+			set stable to 0
+		end if
+		set lastSize to sz
+	end repeat
+end waitFile
+
 on addErr(acc, e)
 	if acc is "" then return e as text
 	return acc & " / " & (e as text)
@@ -315,8 +367,12 @@ on run argv
 			-- waiting for the 10-minute limit.
 			try
 				with timeout of 60 seconds
-					open (POSIX file srcPath)
-					repeat 120 times
+					-- PowerPoint for Mac opens the file but often never replies to
+					-- "open", so send it without waiting and look for the window.
+					ignoring application responses
+						open (POSIX file srcPath)
+					end ignoring
+					repeat 240 times
 						try
 							repeat with p in presentations
 								if (name of p as text) contains prefix then
@@ -350,28 +406,28 @@ on run argv
 				set sw to slide width of page setup of pres
 				set sh to slide height of page setup of pres
 			end try
-			repeat with fmt in {"PNG", "JPG"}
+			-- Saves are sent without waiting for a reply too (PowerPoint for
+			-- Mac may never send one); progress is judged by the files.
+			set nSlides to 0
+			try
+				set nSlides to count of slides of pres
+			end try
+			repeat with attempt in {"png-posix", "png-text", "jpg-posix"}
 				if not (my imagesWritten(slidesPath)) then
 					try
-						if (fmt as text) is "PNG" then
-							save pres in (POSIX file slidesPath) as save as PNG
-						else
-							save pres in (POSIX file slidesPath) as save as JPG
-						end if
+						ignoring application responses
+							if (attempt as text) is "png-posix" then
+								save pres in (POSIX file slidesPath) as save as PNG
+							else if (attempt as text) is "png-text" then
+								save pres in slidesPath as save as PNG
+							else
+								save pres in (POSIX file slidesPath) as save as JPG
+							end if
+						end ignoring
 					on error e3
 						set saveErr to my addErr(saveErr, e3)
 					end try
-				end if
-				if not (my imagesWritten(slidesPath)) then
-					try
-						if (fmt as text) is "PNG" then
-							save pres in slidesPath as save as PNG
-						else
-							save pres in slidesPath as save as JPG
-						end if
-					on error e4
-						set saveErr to my addErr(saveErr, e4)
-					end try
+					my waitImages(slidesPath, nSlides)
 				end if
 			end repeat
 			if my imagesWritten(slidesPath) then
@@ -380,24 +436,27 @@ on run argv
 				-- Last resort: PDF.
 				my status(statusPath, "pdf")
 				try
-					save pres in (POSIX file pdfPath) as save as PDF
+					ignoring application responses
+						save pres in (POSIX file pdfPath) as save as PDF
+					end ignoring
 				on error e1
 					set saveErr to my addErr(saveErr, e1)
 				end try
-				if not (my pdfWritten(pdfPath)) then
-					try
-						save pres in pdfPath as save as PDF
-					on error e2
-						set saveErr to my addErr(saveErr, e2)
-					end try
-				end if
+				my waitFile(pdfPath)
 				if my pdfWritten(pdfPath) then set outcome to "pdf"
 			end if
 			my status(statusPath, "closing")
 			try
-				close pres saving no
+				ignoring application responses
+					close pres saving no
+				end ignoring
 			end try
-			if not wasRunning and (count of presentations) is 0 then quit
+			delay 1
+			try
+				with timeout of 20 seconds
+					if not wasRunning and (count of presentations) is 0 then quit
+				end timeout
+			end try
 		end tell
 	end timeout
 	if outcome is not "" then return outcome
