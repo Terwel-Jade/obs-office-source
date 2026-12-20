@@ -554,6 +554,7 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	// and a copy the user has open in PowerPoint is never touched or closed.
 	const size_t dot = src.find_last_of(L'.');
 	const std::wstring copy = make_temp_path(L"source", dot == std::wstring::npos ? L"" : src.substr(dot));
+	report(localized("Progress.Copying"), 2);
 	const bool copied = CopyFileW(src.c_str(), copy.c_str(), FALSE) != 0;
 	if (!copied)
 		obs_log(LOG_WARNING, "Could not copy the file to the temp folder (error %lu); opening it read-only in place",
@@ -570,6 +571,8 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	const std::wstring open_path = copied ? copy : src;
 	obs_log(LOG_INFO, "Exporting '%s' with Microsoft %s", path.c_str(), app_for_kind(kind_));
 	const ULONGLONG t0 = GetTickCount64();
+
+	report(localized("Progress.ExportPdf", {app_for_kind(kind_)}), -1);
 
 	Result res;
 	SlideImages slide_images;
@@ -592,6 +595,7 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 		SetFileAttributesW(copy.c_str(), FILE_ATTRIBUTE_NORMAL);
 		DeleteFileW(copy.c_str());
 	}
+	report(localized("Progress.Rendering"), 97);
 
 	if (res.ok() && !slide_images.files.empty()) {
 		DeleteFileW(pdf.c_str());

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <filesystem>
 
+#include <obs-module.h>
+
 #if defined(_WIN32)
 #include "document/office-win/office-com-document.hpp"
 #elif defined(__APPLE__)
@@ -32,6 +34,20 @@ DocKind kind_from_path(const std::string &path)
 	if (ext == ".pdf")
 		return DocKind::Pdf;
 	return DocKind::Unknown;
+}
+
+std::string localized(const char *key, const std::vector<std::string> &args)
+{
+	std::string text = obs_module_text(key);
+	for (size_t i = 0; i < args.size(); ++i) {
+		const std::string token = "%" + std::to_string(i + 1);
+		size_t pos = text.find(token);
+		while (pos != std::string::npos) {
+			text.replace(pos, token.size(), args[i]);
+			pos = text.find(token, pos + args[i].size());
+		}
+	}
+	return text;
 }
 
 const char *app_for_kind(DocKind kind)

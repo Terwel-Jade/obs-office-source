@@ -1,6 +1,7 @@
 #include "office-source.hpp"
 
 #include "ui/office-check.hpp"
+#include "ui/progress-toast.hpp"
 #include "source-registry.hpp"
 
 #include <plugin-support.h>
@@ -652,7 +653,18 @@ void OfficeSource::do_open()
 		std::lock_guard<std::mutex> lock(settings_mutex_);
 		password = password_;
 	}
+	// Progress window while Office exports; closed when this function ends,
+	// whatever the outcome (an error popup takes over on failure).
+	const uintptr_t toast_key = reinterpret_cast<uintptr_t>(source_);
+	struct EndToast {
+		uintptr_t key;
+		~EndToast() { progress_end(key); }
+	} end_toast{toast_key};
+	progress_begin(toast_key, path);
+	doc_->set_progress([toast_key](const std::string &s, int p) { progress_update(toast_key, s, p); });
+
 	OpenResult res = doc_->open(path, password);
+	doc_->set_progress(nullptr);
 	if (!res.ok) {
 		if (res.app_missing) {
 			show_missing_app_popup(app_for_kind(kind) ? app_for_kind(kind) : "Office", path);

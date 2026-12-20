@@ -17,8 +17,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -29,7 +31,7 @@ namespace oos {
 
     namespace {
 
-        constexpr double kScriptTimeoutSeconds = 180.0;
+        constexpr double kScriptTimeoutSeconds = 600.0;  // big decks saved as pictures take minutes
         constexpr size_t kCacheKeep = 30;
 
         NSString *bundle_id_for(DocKind kind)
@@ -200,7 +202,9 @@ namespace oos {
 
         // Runs an AppleScript with /usr/bin/osascript. Out of process, so it is safe
         // on any thread and a stuck Office app can't hang OBS.
-        ScriptResult run_osascript(const std::string &script, const std::vector<std::string> &args)
+        // on_tick (optional) runs about twice a second while the script runs.
+        ScriptResult run_osascript(const std::string &script, const std::vector<std::string> &args,
+                                   const std::function<void()> &on_tick = nullptr)
         {
             ScriptResult r;
             @autoreleasepool {
@@ -224,7 +228,12 @@ namespace oos {
                 }
                 const auto deadline =
                     std::chrono::steady_clock::now() + std::chrono::duration<double>(kScriptTimeoutSeconds);
+                auto next_tick = std::chrono::steady_clock::now();
                 while (task.running) {
+                    if (on_tick && std::chrono::steady_clock::now() >= next_tick) {
+                        on_tick();
+                        next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    }
                     if (std::chrono::steady_clock::now() > deadline) {
                         [task terminate];
                         r.timed_out = true;
@@ -246,7 +255,7 @@ namespace oos {
 
         // Every script gets: 1 source copy (POSIX path), 2 output PDF (POSIX path),
         // 3 password ("" = none), 4 file name of the copy, 5 folder for slide
-        // pictures (PowerPoint fallback only). The app is quit at the
+        // pictures and 6 progress file (PowerPoint only). The app is quit at the
         // end only if the script launched it and nothing else is open. Paths are
         // tried as POSIX first, then HFS, because Office dictionaries vary by version.
         const char *kPowerPointScript = R"AS(
@@ -271,6 +280,13 @@ on imagesWritten(d)
 	end try
 end imagesWritten
 
+-- Progress for the plugin: one line per step, read while the script runs.
+on status(p, msg)
+	try
+		do shell script "echo " & quoted form of msg & " >> " & quoted form of p
+	end try
+end status
+
 on addErr(acc, e)
 	if acc is "" then return e as text
 	return acc & " / " & (e as text)
@@ -281,6 +297,7 @@ on run argv
 	set pdfPath to item 2 of argv
 	set copyName to item 4 of argv
 	set slidesPath to item 5 of argv
+	set statusPath to item 6 of argv
 	-- "oos-" + 16 hex digits: unique, and still matches if PowerPoint
 	-- decorates the window name (e.g. "[Read-Only]").
 	set prefix to text 1 thru 20 of copyName
@@ -304,6 +321,8 @@ on run argv
 				delay 0.25
 			end repeat
 			if pres is missing value then error "PowerPoint did not open the file"
+			my status(statusPath, "slides " & ((count of slides of pres) as text))
+			my status(statusPath, "pdf")
 			try
 				save pres in (POSIX file pdfPath) as save as PDF
 			on error e1
@@ -321,6 +340,7 @@ on run argv
 			else
 				-- PDF refused (often a font that may not be embedded):
 				-- save the slides as pictures instead, like Windows does.
+				my status(statusPath, "pictures")
 				set sw to 0
 				set sh to 0
 				try
@@ -566,6 +586,7 @@ end run
         fs::remove(pdf, ec);
         remove_slide_outputs(slides);
         ec.clear();
+        report(localized("Progress.Copying"), 2);
         fs::copy_file(fs::u8path(path), copy, fs::copy_options::overwrite_existing, ec);
         if (ec) {
             r.error = "Could not copy the file for " + std::string(app_for_kind(kind_)) + ": " + ec.message();
@@ -586,9 +607,49 @@ end run
 
         obs_log(LOG_INFO, "Exporting '%s' with Microsoft %s", path.c_str(), app_for_kind(kind_));
         const auto t0 = std::chrono::steady_clock::now();
-        const ScriptResult sr =
-            run_osascript(script_for(kind_), {copy.u8string(), pdf.u8string(), password, copy_name, slides.u8string()});
+        const fs::path status_file = work / ("oos-" + key + ".status");
+        fs::remove(status_file, ec);
+        const std::string app = app_for_kind(kind_);
+        report(localized("Progress.Opening", {app}), 5);
+        if (kind_ != DocKind::Presentation)
+            report(localized("Progress.ExportPdf", {app}), -1);  // Word/Excel report no steps
+        // Progress from the script's status lines and, while PowerPoint saves
+        // pictures, from how many slide images exist so far.
+        std::string last_phase;
+        auto on_tick = [&]() {
+            std::ifstream f(status_file);
+            std::string line, phase;
+            int slide_count = 0;
+            while (std::getline(f, line)) {
+                if (line.rfind("slides ", 0) == 0)
+                    slide_count = std::atoi(line.c_str() + 7);
+                else if (!line.empty())
+                    phase = line;
+            }
+            if (phase == "pdf") {
+                if (last_phase != phase)
+                    report(localized("Progress.ExportPdf", {app}), -1);
+            } else if (phase == "pictures") {
+                int done = 0;
+                const std::string base = slides.filename().u8string();
+                for (const std::string &img : list_slide_images(work.u8string()))
+                    if (img.find(base) != std::string::npos)
+                        ++done;
+                if (slide_count > 0)
+                    report(localized("Progress.ExportPicturesCount",
+                                     {std::to_string(std::min(done, slide_count)), std::to_string(slide_count)}),
+                           10 + 85 * std::min(done, slide_count) / slide_count);
+                else
+                    report(localized("Progress.ExportPictures"), -1);
+            }
+            last_phase = phase;
+        };
+        const ScriptResult sr = run_osascript(
+            script_for(kind_),
+            {copy.u8string(), pdf.u8string(), password, copy_name, slides.u8string(), status_file.u8string()}, on_tick);
         fs::remove(copy, ec);
+        fs::remove(status_file, ec);
+        report(localized("Progress.Rendering"), 97);
 
         double slide_w = 0, slide_h = 0;
         std::string pdf_errors;
