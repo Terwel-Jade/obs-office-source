@@ -1,6 +1,7 @@
 #include "office-source.hpp"
 
 #include "ui/office-check.hpp"
+#include "ui/progress-toast.hpp"
 #include "source-registry.hpp"
 
 #include <plugin-support.h>
@@ -73,9 +74,7 @@ OfficeSource::OfficeSource(obs_data_t *settings, obs_source_t *source) : source_
 		ph, "void prev()", [](void *d, calldata_t *) { static_cast<OfficeSource *>(d)->prev(); }, this);
 	proc_handler_add(
 		ph, "void go_to(in int index)",
-		[](void *d, calldata_t *cd) {
-			static_cast<OfficeSource *>(d)->go_to((int)calldata_int(cd, "index"));
-		},
+		[](void *d, calldata_t *cd) { static_cast<OfficeSource *>(d)->go_to((int)calldata_int(cd, "index")); },
 		this);
 	proc_handler_add(
 		ph, "void get_state(out int index, out int count)",
@@ -232,7 +231,8 @@ void OfficeSource::update(obs_data_t *settings)
 		sizing_ = sm;
 
 		default_transition_.type = transition_from_string(obs_data_get_string(settings, "transition"));
-		default_transition_.duration_ms = (uint32_t)std::max<long long>(0, obs_data_get_int(settings, "transition_ms"));
+		default_transition_.duration_ms =
+			(uint32_t)std::max<long long>(0, obs_data_get_int(settings, "transition_ms"));
 
 		overlays_ = overlays_from_settings(settings);
 		{
@@ -387,9 +387,11 @@ void OfficeSource::prev()
 			strip = strip_;
 		}
 		const int cur = target_index_.load();
-		if (strip && cur >= 0 && cur < (int)strip->tops.size() && scroll_target_.load() > strip->tops[cur] + 2) {
+		if (strip && cur >= 0 && cur < (int)strip->tops.size() &&
+		    scroll_target_.load() > strip->tops[cur] + 2) {
 			go_to(cur);
-			scroll_target_ = std::clamp<int64_t>(strip->tops[cur], 0, strip_max_scroll(*strip, canvas_h_.load()));
+			scroll_target_ =
+				std::clamp<int64_t>(strip->tops[cur], 0, strip_max_scroll(*strip, canvas_h_.load()));
 			return;
 		}
 	}
@@ -652,7 +654,18 @@ void OfficeSource::do_open()
 		std::lock_guard<std::mutex> lock(settings_mutex_);
 		password = password_;
 	}
+	// Progress window while Office exports; closed when this function ends,
+	// whatever the outcome (an error popup takes over on failure).
+	const uintptr_t toast_key = reinterpret_cast<uintptr_t>(source_);
+	struct EndToast {
+		uintptr_t key;
+		~EndToast() { progress_end(key); }
+	} end_toast{toast_key};
+	progress_begin(toast_key, path);
+	doc_->set_progress([toast_key](const std::string &s, int p) { progress_update(toast_key, s, p); });
+
 	OpenResult res = doc_->open(path, password);
+	doc_->set_progress(nullptr);
 	if (!res.ok) {
 		if (res.app_missing) {
 			show_missing_app_popup(app_for_kind(kind) ? app_for_kind(kind) : "Office", path);
@@ -1541,8 +1554,12 @@ void OfficeSource::register_source()
 	info.enum_active_sources = [](void *data, obs_source_enum_proc_t cb, void *param) {
 		static_cast<OfficeSource *>(data)->enum_active(cb, param);
 	};
-	info.show = [](void *data) { static_cast<OfficeSource *>(data)->show(); };
-	info.hide = [](void *data) { static_cast<OfficeSource *>(data)->hide(); };
+	info.show = [](void *data) {
+		static_cast<OfficeSource *>(data)->show();
+	};
+	info.hide = [](void *data) {
+		static_cast<OfficeSource *>(data)->hide();
+	};
 	info.mouse_wheel = [](void *data, const struct obs_mouse_event *, int x_delta, int y_delta) {
 		(void)x_delta;
 		auto *self = static_cast<OfficeSource *>(data);
@@ -1559,45 +1576,95 @@ void OfficeSource::register_source()
 		int key = -1;
 #if defined(_WIN32)
 		switch (event->native_vkey) {
-		case 0x26: key = NavUp; break;       // VK_UP
-		case 0x28: key = NavDown; break;     // VK_DOWN
-		case 0x21: key = NavPageUp; break;   // VK_PRIOR
-		case 0x22: key = NavPageDown; break; // VK_NEXT
-		case 0x24: key = NavHome; break;     // VK_HOME
-		case 0x23: key = NavEnd; break;      // VK_END
-		case 0x25: key = NavLeft; break;     // VK_LEFT
-		case 0x27: key = NavRight; break;    // VK_RIGHT
-		case 0x20: key = NavPageDown; break; // VK_SPACE
+		case 0x26:
+			key = NavUp;
+			break; // VK_UP
+		case 0x28:
+			key = NavDown;
+			break; // VK_DOWN
+		case 0x21:
+			key = NavPageUp;
+			break; // VK_PRIOR
+		case 0x22:
+			key = NavPageDown;
+			break; // VK_NEXT
+		case 0x24:
+			key = NavHome;
+			break; // VK_HOME
+		case 0x23:
+			key = NavEnd;
+			break; // VK_END
+		case 0x25:
+			key = NavLeft;
+			break; // VK_LEFT
+		case 0x27:
+			key = NavRight;
+			break; // VK_RIGHT
+		case 0x20:
+			key = NavPageDown;
+			break; // VK_SPACE
 		}
 #elif defined(__APPLE__)
 		switch (event->native_vkey) {
-		case 126: key = NavUp; break;
-		case 125: key = NavDown; break;
-		case 116: key = NavPageUp; break;
-		case 121: key = NavPageDown; break;
-		case 115: key = NavHome; break;
-		case 119: key = NavEnd; break;
-		case 123: key = NavLeft; break;
-		case 124: key = NavRight; break;
-		case 49: key = NavPageDown; break; // space
+		case 126:
+			key = NavUp;
+			break;
+		case 125:
+			key = NavDown;
+			break;
+		case 116:
+			key = NavPageUp;
+			break;
+		case 121:
+			key = NavPageDown;
+			break;
+		case 115:
+			key = NavHome;
+			break;
+		case 119:
+			key = NavEnd;
+			break;
+		case 123:
+			key = NavLeft;
+			break;
+		case 124:
+			key = NavRight;
+			break;
+		case 49:
+			key = NavPageDown;
+			break; // space
 		}
 #endif
 		if (key >= 0)
 			static_cast<OfficeSource *>(data)->handle_nav_key(key);
 	};
 	info.icon_type = OBS_ICON_TYPE_SLIDESHOW;
-	info.get_name = [](void *) { return obs_module_text("SourceName"); };
+	info.get_name = [](void *) {
+		return obs_module_text("SourceName");
+	};
 	info.create = [](obs_data_t *settings, obs_source_t *source) -> void * {
 		return new OfficeSource(settings, source);
 	};
-	info.destroy = [](void *data) { delete static_cast<OfficeSource *>(data); };
-	info.update = [](void *data, obs_data_t *settings) { static_cast<OfficeSource *>(data)->update(settings); };
+	info.destroy = [](void *data) {
+		delete static_cast<OfficeSource *>(data);
+	};
+	info.update = [](void *data, obs_data_t *settings) {
+		static_cast<OfficeSource *>(data)->update(settings);
+	};
 	info.get_defaults = get_defaults;
 	info.get_properties = get_properties;
-	info.get_width = [](void *data) { return static_cast<OfficeSource *>(data)->width(); };
-	info.get_height = [](void *data) { return static_cast<OfficeSource *>(data)->height(); };
-	info.video_tick = [](void *data, float seconds) { static_cast<OfficeSource *>(data)->tick(seconds); };
-	info.video_render = [](void *data, gs_effect_t *) { static_cast<OfficeSource *>(data)->render(); };
+	info.get_width = [](void *data) {
+		return static_cast<OfficeSource *>(data)->width();
+	};
+	info.get_height = [](void *data) {
+		return static_cast<OfficeSource *>(data)->height();
+	};
+	info.video_tick = [](void *data, float seconds) {
+		static_cast<OfficeSource *>(data)->tick(seconds);
+	};
+	info.video_render = [](void *data, gs_effect_t *) {
+		static_cast<OfficeSource *>(data)->render();
+	};
 	obs_register_source(&info);
 }
 

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,10 +54,27 @@ public:
 	virtual const char *required_app() const { return nullptr; }
 	// PDF pages never get transitions (by design).
 	bool supports_transitions() const { return kind() != DocKind::Pdf; }
+
+	// Progress while open() runs, called on the worker thread: a short step
+	// text and a percentage (0-100), or -1 when the step can't be measured.
+	using ProgressFn = std::function<void(const std::string &step, int percent)>;
+	void set_progress(ProgressFn fn) { progress_ = std::move(fn); }
+
+protected:
+	void report(const std::string &step, int percent) const
+	{
+		if (progress_)
+			progress_(step, percent);
+	}
+
+private:
+	ProgressFn progress_;
 };
 
 DocKind kind_from_path(const std::string &path);
 const char *app_for_kind(DocKind kind);
+// Localised text for key with %1, %2... replaced by args (for progress steps).
+std::string localized(const char *key, const std::vector<std::string> &args = {});
 
 // Picks the backend for the file type on this platform.
 std::unique_ptr<Document> create_document(const std::string &path);

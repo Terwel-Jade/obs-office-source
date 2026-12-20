@@ -81,6 +81,8 @@ target_sources(
     src/ui/office-check.hpp
     src/ui/overlay-dialog.cpp
     src/ui/overlay-dialog.hpp
+    src/ui/progress-toast.cpp
+    src/ui/progress-toast.hpp
     src/ui/thumbnail-window.cpp
     src/ui/thumbnail-window.hpp
 )
@@ -101,15 +103,25 @@ if(OS_WINDOWS)
 elseif(OS_MACOS)
   target_sources(
     ${CMAKE_PROJECT_NAME}
-    PRIVATE src/document/office-mac/office-mac-document.mm src/document/office-mac/office-mac-document.hpp
+    PRIVATE
+      src/document/office-mac/image-sequence-mac.hpp
+      src/document/office-mac/image-sequence-mac.mm
+      src/document/office-mac/office-mac-document.hpp
+      src/document/office-mac/office-mac-document.mm
   )
-  set_source_files_properties(src/document/office-mac/office-mac-document.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+  set_source_files_properties(
+    src/document/office-mac/office-mac-document.mm
+    src/document/office-mac/image-sequence-mac.mm
+    PROPERTIES COMPILE_FLAGS "-fobjc-arc"
+  )
   target_link_libraries(
     ${CMAKE_PROJECT_NAME}
     PRIVATE
       "$<LINK_LIBRARY:FRAMEWORK,Foundation.framework>"
       "$<LINK_LIBRARY:FRAMEWORK,AppKit.framework>"
       "$<LINK_LIBRARY:FRAMEWORK,ScriptingBridge.framework>"
+      "$<LINK_LIBRARY:FRAMEWORK,ImageIO.framework>"
+      "$<LINK_LIBRARY:FRAMEWORK,CoreGraphics.framework>"
   )
 endif()
 

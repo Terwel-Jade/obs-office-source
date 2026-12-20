@@ -6,6 +6,8 @@
 #include <cstring>
 #include <filesystem>
 
+#include <obs-module.h>
+
 #if defined(_WIN32)
 #include "document/office-win/office-com-document.hpp"
 #elif defined(__APPLE__)
@@ -34,6 +36,20 @@ DocKind kind_from_path(const std::string &path)
 	return DocKind::Unknown;
 }
 
+std::string localized(const char *key, const std::vector<std::string> &args)
+{
+	std::string text = obs_module_text(key);
+	for (size_t i = 0; i < args.size(); ++i) {
+		const std::string token = "%" + std::to_string(i + 1);
+		size_t pos = text.find(token);
+		while (pos != std::string::npos) {
+			text.replace(pos, token.size(), args[i]);
+			pos = text.find(token, pos + args[i].size());
+		}
+	}
+	return text;
+}
+
 const char *app_for_kind(DocKind kind)
 {
 	switch (kind) {
@@ -60,7 +76,8 @@ bool Document::render_region(int index, uint32_t page_w, uint32_t page_h, uint32
 	out.height = h;
 	out.bgra.resize((size_t)w * h * 4);
 	for (uint32_t row = 0; row < h; ++row)
-		std::memcpy(&out.bgra[(size_t)row * w * 4], &full.bgra[((size_t)(y + row) * page_w + x) * 4], (size_t)w * 4);
+		std::memcpy(&out.bgra[(size_t)row * w * 4], &full.bgra[((size_t)(y + row) * page_w + x) * 4],
+			    (size_t)w * 4);
 	return true;
 }
 
