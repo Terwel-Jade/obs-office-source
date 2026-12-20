@@ -76,7 +76,8 @@ bool Document::render_region(int index, uint32_t page_w, uint32_t page_h, uint32
 	out.height = h;
 	out.bgra.resize((size_t)w * h * 4);
 	for (uint32_t row = 0; row < h; ++row)
-		std::memcpy(&out.bgra[(size_t)row * w * 4], &full.bgra[((size_t)(y + row) * page_w + x) * 4], (size_t)w * 4);
+		std::memcpy(&out.bgra[(size_t)row * w * 4], &full.bgra[((size_t)(y + row) * page_w + x) * 4],
+			    (size_t)w * 4);
 	return true;
 }
 

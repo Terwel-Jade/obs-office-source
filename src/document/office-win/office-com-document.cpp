@@ -557,7 +557,8 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 	report(localized("Progress.Copying"), 2);
 	const bool copied = CopyFileW(src.c_str(), copy.c_str(), FALSE) != 0;
 	if (!copied)
-		obs_log(LOG_WARNING, "Could not copy the file to the temp folder (error %lu); opening it read-only in place",
+		obs_log(LOG_WARNING,
+			"Could not copy the file to the temp folder (error %lu); opening it read-only in place",
 			GetLastError());
 	if (copied && pw.empty()) {
 		// Same as clicking "Read Only" at a "password to modify" prompt.
@@ -603,12 +604,13 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 			(unsigned long long)(GetTickCount64() - t0));
 		const bool cached = !key.empty();
 		if (cached) {
-			write_page_size(slides_folder, slide_images.w_pt, slide_images.h_pt); // marks the entry complete
+			write_page_size(slides_folder, slide_images.w_pt,
+					slide_images.h_pt); // marks the entry complete
 			prune_cache(root);
 		}
 		pdf_ = std::make_unique<ImageSequenceDocument>(kind_, std::move(slide_images.files), slide_images.w_pt,
-							       slide_images.h_pt, cached ? std::wstring() : slides_folder,
-							       !cached);
+							       slide_images.h_pt,
+							       cached ? std::wstring() : slides_folder, !cached);
 		OpenResult ir = pdf_->open(path, std::string());
 		if (!ir.ok) {
 			pdf_.reset();
@@ -625,7 +627,8 @@ OpenResult OfficeComDocument::open(const std::string &path, const std::string &p
 		DeleteFileW(pdf.c_str());
 		if (mentions_password(res) || is_encrypted_ooxml(src)) // missing or wrong password
 			r.needs_password = true;
-		r.error = std::string("Microsoft ") + app_for_kind(kind_) + " could not open the file: " + res.message();
+		r.error =
+			std::string("Microsoft ") + app_for_kind(kind_) + " could not open the file: " + res.message();
 		obs_log(LOG_WARNING, "%s", r.error.c_str());
 		return r;
 	}
@@ -678,8 +681,8 @@ bool OfficeComDocument::render_page(int index, uint32_t width, uint32_t height, 
 	return pdf_ && pdf_->render_page(index, width, height, out);
 }
 
-bool OfficeComDocument::render_region(int index, uint32_t page_w, uint32_t page_h, uint32_t x, uint32_t y,
-					  uint32_t w, uint32_t h, PageImage &out)
+bool OfficeComDocument::render_region(int index, uint32_t page_w, uint32_t page_h, uint32_t x, uint32_t y, uint32_t w,
+				      uint32_t h, PageImage &out)
 {
 	return pdf_ && pdf_->render_region(index, page_w, page_h, x, y, w, h, out);
 }
