@@ -38,4 +38,7 @@ private:
 // of the file name ("Slide12.png"; the base name is localised).
 std::vector<std::string> list_slide_images(const std::string &dir);
 
+// Pixel size of an image file, for the log.
+bool image_pixel_size(const std::string &path, int &width, int &height);
+
 } // namespace oos

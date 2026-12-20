@@ -53,6 +53,25 @@ namespace oos {
         return out;
     }
 
+    bool image_pixel_size(const std::string &path, int &width, int &height)
+    {
+        width = height = 0;
+        @autoreleasepool {
+            NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+            CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef) url, nullptr);
+            if (!src)
+                return false;
+            CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+            if (img) {
+                width = (int) CGImageGetWidth(img);
+                height = (int) CGImageGetHeight(img);
+                CGImageRelease(img);
+            }
+            CFRelease(src);
+        }
+        return width > 0 && height > 0;
+    }
+
     ImageSequenceMacDocument::ImageSequenceMacDocument(DocKind kind, std::vector<std::string> files, double page_w_pt,
                                                        double page_h_pt, std::string folder_to_remove,
                                                        bool owns_folder) :

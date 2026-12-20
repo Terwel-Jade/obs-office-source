@@ -12,6 +12,8 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 
+#include <sys/xattr.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -306,6 +308,7 @@ on run argv
 	set outcome to ""
 	with timeout of 600 seconds
 		tell application id "com.microsoft.Powerpoint"
+			my status(statusPath, "opening")
 			open (POSIX file srcPath)
 			set pres to missing value
 			repeat 120 times
@@ -320,61 +323,63 @@ on run argv
 				if pres is not missing value then exit repeat
 				delay 0.25
 			end repeat
-			if pres is missing value then error "PowerPoint did not open the file"
+			if pres is missing value then error "PowerPoint opened the file but scripting can't see it (Protected View?)"
 			my status(statusPath, "slides " & ((count of slides of pres) as text))
-			my status(statusPath, "pdf")
+			-- Pictures first: PowerPoint for Mac renders them locally. Its PDF
+			-- export can go through a Microsoft online service, which hangs
+			-- for minutes or fails with "unknown error" behind office
+			-- firewalls/proxies or when a font may not be embedded.
+			my status(statusPath, "pictures")
+			set sw to 0
+			set sh to 0
 			try
-				save pres in (POSIX file pdfPath) as save as PDF
-			on error e1
-				set saveErr to my addErr(saveErr, e1)
+				set sw to slide width of page setup of pres
+				set sh to slide height of page setup of pres
 			end try
-			if not (my pdfWritten(pdfPath)) then
-				try
-					save pres in pdfPath as save as PDF
-				on error e2
-					set saveErr to my addErr(saveErr, e2)
-				end try
-			end if
-			if my pdfWritten(pdfPath) then
-				set outcome to "pdf"
-			else
-				-- PDF refused (often a font that may not be embedded):
-				-- save the slides as pictures instead, like Windows does.
-				my status(statusPath, "pictures")
-				set sw to 0
-				set sh to 0
-				try
-					set sw to slide width of page setup of pres
-					set sh to slide height of page setup of pres
-				end try
-				repeat with fmt in {"PNG", "JPG"}
-					if not (my imagesWritten(slidesPath)) then
-						try
-							if (fmt as text) is "PNG" then
-								save pres in (POSIX file slidesPath) as save as PNG
-							else
-								save pres in (POSIX file slidesPath) as save as JPG
-							end if
-						on error e3
-							set saveErr to my addErr(saveErr, e3)
-						end try
-					end if
-					if not (my imagesWritten(slidesPath)) then
-						try
-							if (fmt as text) is "PNG" then
-								save pres in slidesPath as save as PNG
-							else
-								save pres in slidesPath as save as JPG
-							end if
-						on error e4
-							set saveErr to my addErr(saveErr, e4)
-						end try
-					end if
-				end repeat
-				if my imagesWritten(slidesPath) then
-					set outcome to "images " & ((sw as integer) as text) & " " & ((sh as integer) as text) & " | " & saveErr
+			repeat with fmt in {"PNG", "JPG"}
+				if not (my imagesWritten(slidesPath)) then
+					try
+						if (fmt as text) is "PNG" then
+							save pres in (POSIX file slidesPath) as save as PNG
+						else
+							save pres in (POSIX file slidesPath) as save as JPG
+						end if
+					on error e3
+						set saveErr to my addErr(saveErr, e3)
+					end try
 				end if
+				if not (my imagesWritten(slidesPath)) then
+					try
+						if (fmt as text) is "PNG" then
+							save pres in slidesPath as save as PNG
+						else
+							save pres in slidesPath as save as JPG
+						end if
+					on error e4
+						set saveErr to my addErr(saveErr, e4)
+					end try
+				end if
+			end repeat
+			if my imagesWritten(slidesPath) then
+				set outcome to "images " & ((sw as integer) as text) & " " & ((sh as integer) as text) & " | " & saveErr
+			else
+				-- Last resort: PDF.
+				my status(statusPath, "pdf")
+				try
+					save pres in (POSIX file pdfPath) as save as PDF
+				on error e1
+					set saveErr to my addErr(saveErr, e1)
+				end try
+				if not (my pdfWritten(pdfPath)) then
+					try
+						save pres in pdfPath as save as PDF
+					on error e2
+						set saveErr to my addErr(saveErr, e2)
+					end try
+				end if
+				if my pdfWritten(pdfPath) then set outcome to "pdf"
 			end if
+			my status(statusPath, "closing")
 			try
 				close pres saving no
 			end try
@@ -492,7 +497,8 @@ end run
         {
             const std::string app = std::string("Microsoft ") + app_for_kind(kind);
             if (r.timed_out)
-                return app + " did not finish exporting within 3 minutes.";
+                return app + " did not finish within " + std::to_string((int) (kScriptTimeoutSeconds / 60)) +
+                       " minutes.";
             if (r.err.find("-1743") != std::string::npos || r.err.find("Not authorized") != std::string::npos ||
                 r.err.find("not allowed") != std::string::npos)
                 return "OBS is not allowed to control " + app +
@@ -593,6 +599,10 @@ end run
             return r;
         }
 
+        // A copy of a downloaded file keeps its quarantine flag, which can make
+        // Office open it in Protected View, where scripting can't reach it.
+        removexattr(copy.c_str(), "com.apple.quarantine", 0);
+
         if (password.empty() && !encrypted) {
             // Same as clicking "Read Only" at a "password to modify" prompt, which
             // PowerPoint for Mac's scripting can't do itself.
@@ -647,6 +657,7 @@ end run
         const ScriptResult sr = run_osascript(
             script_for(kind_),
             {copy.u8string(), pdf.u8string(), password, copy_name, slides.u8string(), status_file.u8string()}, on_tick);
+        on_tick();  // pick up the last step the script reached
         fs::remove(copy, ec);
         fs::remove(status_file, ec);
         report(localized("Progress.Rendering"), 97);
@@ -655,7 +666,8 @@ end run
         std::string pdf_errors;
         if (sr.ok && !fs::exists(pdf, ec) && parse_images_outcome(sr.out, slide_w, slide_h, pdf_errors)) {
             // PowerPoint would not make a PDF but saved the slides as pictures.
-            obs_log(LOG_INFO, "PowerPoint could not save a PDF (%s); using slide pictures instead", pdf_errors.c_str());
+            obs_log(LOG_INFO, "PowerPoint saved the slides as pictures%s%s",
+                    pdf_errors.empty() ? "" : "; notes: ", pdf_errors.c_str());
             fs::path folder = slides;
             bool owned = true;
             if (!cached_slides.empty()) {
@@ -701,6 +713,9 @@ end run
                 LOG_INFO, "Exported %d slide pictures in %lld ms", (int) files.size(),
                 (long long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
                     .count());
+            int px_w = 0, px_h = 0;
+            if (image_pixel_size(files.front(), px_w, px_h))
+                obs_log(LOG_INFO, "Slide pictures are %dx%d px", px_w, px_h);
             // Uncached pictures are not in one folder for sure: delete them on close
             // by owning the slides folder and clearing the siblings later.
             pdf_ = std::make_unique<ImageSequenceMacDocument>(kind_, std::move(files), slide_w, slide_h,
@@ -716,6 +731,12 @@ end run
             if (encrypted || lower(sr.err).find("password") != std::string::npos)
                 r.needs_password = true;  // missing or wrong password
             r.error = friendly_error(kind_, sr);
+            const std::string step = last_phase == "opening"    ? "opening the file"
+                                     : last_phase == "pictures" ? "saving the slides as pictures"
+                                     : last_phase == "pdf"      ? "saving a PDF"
+                                                                : last_phase;
+            if (!step.empty())
+                r.error += " Last step: " + step + ".";
             obs_log(LOG_WARNING, "%s", r.error.c_str());
             obs_log(LOG_WARNING, "osascript ok=%d timed_out=%d stdout='%s' stderr='%s'", sr.ok ? 1 : 0,
                     sr.timed_out ? 1 : 0, sr.out.c_str(), sr.err.c_str());
