@@ -573,6 +573,11 @@ end run
                        "dialog (for example Protected View, Enable Editing or a file-access prompt). Switch "
                        "to " +
                        app + ", answer it, then reload the source.";
+            if (r.err.find("OOS_NO_ANSWER") != std::string::npos)
+                return "macOS is holding OBS's requests to " + app +
+                       " (a stale Automation permission). Quit OBS, run this in Terminal: "
+                       "tccutil reset AppleEvents com.obsproject.obs-studio , reopen OBS and click Allow "
+                       "when macOS asks.";
             if (r.err.find("OOS_NOT_VISIBLE") != std::string::npos)
                 return app +
                        " opened the file but would not let the plugin use it, which usually means Protected "
@@ -654,6 +659,7 @@ end run
             // Wait for the presentation to show up to scripting (PowerPoint may need
             // to start first). Each check is a short osascript of its own.
             bool found = false;
+            bool answered = false;  // PowerPoint replied at least once (even "not there yet")
             std::string last_err;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
             while (std::chrono::steady_clock::now() < deadline) {
@@ -664,6 +670,10 @@ end run
                     found = true;
                     break;
                 }
+                if (!f.timed_out)
+                    answered = true;
+                else
+                    obs_log(LOG_WARNING, "PowerPoint did not answer the plugin within 20 s");
                 if (!f.err.empty())
                     last_err = f.err;
                 if (f.err.find("-1743") != std::string::npos || f.err.find("Not authorized") != std::string::npos) {
@@ -673,7 +683,9 @@ end run
                 [NSThread sleepForTimeInterval:0.5];
             }
             if (!found) {
-                r.err = last_err.empty() ? "OOS_NOT_VISIBLE" : "OOS_NOT_RESPONDING (" + last_err + ")";
+                r.err = !answered          ? "OOS_NO_ANSWER"
+                        : last_err.empty() ? "OOS_NOT_VISIBLE"
+                                           : "OOS_NOT_RESPONDING (" + last_err + ")";
                 run_osascript(kPptCloseScript, {prefix, was_running ? "0" : "1"}, nullptr, 20.0);
                 return r;
             }
