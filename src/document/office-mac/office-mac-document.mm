@@ -260,38 +260,40 @@ namespace oos {
         // but may never answer that event, which stalls everything after it, so
         // the file is opened through Launch Services (like a double-click) and
         // the scripts only find, save and close the presentation.
-        // Find: 1 name prefix. Returns "found <slide count>" or "".
+        // Find: 1 copy file name. Returns "found <slide count>" or "notfound ...".
         const char *kPptFindScript = R"AS(
+-- PowerPoint 16.x rejects (-1750) commands on a presentation reached through
+-- a loop variable or "whose" result held in a variable, so presentations are
+-- always addressed inline by their exact name.
 on run argv
-	set prefix to item 1 of argv
-	set seen to ""
+	set copyName to item 1 of argv
 	tell application id "com.microsoft.Powerpoint"
-		repeat with p in presentations
-			set n to (name of p as text)
-			if n contains prefix then return "found " & ((count of slides of p) as text)
-			set seen to seen & "[" & n & "]"
-		end repeat
-		return "notfound " & ((count of presentations) as text) & " " & seen
+		try
+			return "found " & ((count of slides of presentation copyName) as text)
+		on error errText number errNum
+			set seen to ""
+			try
+				set seen to (name of every presentation) as text
+			end try
+			return "notfound " & (errNum as text) & " " & errText & " | open: " & seen
+		end try
 	end tell
 end run
 )AS";
 
-        // Close: 1 name prefix, 2 "1" = quit PowerPoint if nothing else is open.
+        // Close: 1 copy file name, 2 "1" = quit PowerPoint if nothing else is open.
         const char *kPptCloseScript = R"AS(
 on run argv
-	set prefix to item 1 of argv
+	set copyName to item 1 of argv
 	tell application id "com.microsoft.Powerpoint"
-		repeat with p in presentations
-			if (name of p as text) contains prefix then
-				ignoring application responses
-					close p saving no
-				end ignoring
-				exit repeat
-			end if
-		end repeat
+		try
+			close presentation copyName saving no
+		end try
 		if item 2 of argv is "1" then
 			delay 1
-			if (count of presentations) is 0 then quit
+			try
+				if (count of presentations) is 0 then quit
+			end try
 		end if
 	end tell
 	return "ok"
@@ -303,12 +305,18 @@ end run
 on run argv
 	set closed to 0
 	tell application id "com.microsoft.Powerpoint"
-		repeat with p in (get presentations)
-			if (name of p as text) starts with "oos-" then
-				ignoring application responses
-					close p saving no
-				end ignoring
-				set closed to closed + 1
+		set names to {}
+		try
+			set names to name of every presentation
+		end try
+		if class of names is not list then set names to {}
+		repeat with n in names
+			set nm to n as text
+			if nm starts with "oos-" then
+				try
+					close presentation nm saving no
+					set closed to closed + 1
+				end try
 			end if
 		end repeat
 	end tell
@@ -408,76 +416,40 @@ on addErr(acc, e)
 end addErr
 
 on run argv
-	-- Save step only: the presentation is already open (see kPptFindScript).
+	-- Save step only: the presentation is already open (see kPptFindScript)
+	-- and is addressed inline by its exact name (see the note there).
 	set pdfPath to item 2 of argv
 	set copyName to item 4 of argv
-	set slidesPath to item 5 of argv
 	set statusPath to item 6 of argv
-	-- File name without its extension ("oos-<key>-<n>"; no dots in it).
-	set prefix to text 1 thru ((offset of "." in copyName) - 1) of copyName
+	set hfsPdf to (POSIX file pdfPath) as text
 	set saveErr to ""
-	set outcome to ""
 	tell application id "com.microsoft.Powerpoint"
-		set pres to missing value
-		repeat with p in presentations
-			if (name of p as text) contains prefix then
-				set pres to contents of p
-				exit repeat
-			end if
-		end repeat
-		if pres is missing value then error "OOS_NOT_VISIBLE"
-		set nSlides to count of slides of pres
+		set nSlides to count of slides of presentation copyName
 		my status(statusPath, "slides " & (nSlides as text))
 		my status(statusPath, "pdf")
 		try
-			save pres in (POSIX file pdfPath) as save as PDF
+			save presentation copyName in hfsPdf as save as PDF
 		on error e1
 			set saveErr to my addErr(saveErr, e1)
 		end try
 		if not (my pdfWritten(pdfPath)) then
 			try
-				save pres in pdfPath as save as PDF
+				save presentation copyName in (POSIX file pdfPath) as save as PDF
 			on error e2
 				set saveErr to my addErr(saveErr, e2)
 			end try
 		end if
-		if my pdfWritten(pdfPath) then
-			set outcome to "pdf"
-		else
-			-- PDF refused (for example a font that may not be embedded): try
-			-- slide pictures. Sent without waiting; judged by the files.
-			my status(statusPath, "pictures")
-			set sw to 0
-			set sh to 0
+		if not (my pdfWritten(pdfPath)) then
+			-- Same file made the active one, which PowerPoint accepts too.
 			try
-				set sw to slide width of page setup of pres
-				set sh to slide height of page setup of pres
+				save active presentation in (POSIX file pdfPath) as save as PDF
+			on error e3
+				set saveErr to my addErr(saveErr, e3)
 			end try
-			repeat with attempt in {"png-posix", "png-text", "jpg-posix"}
-				if not (my imagesWritten(slidesPath)) then
-					try
-						ignoring application responses
-							if (attempt as text) is "png-posix" then
-								save pres in (POSIX file slidesPath) as save as PNG
-							else if (attempt as text) is "png-text" then
-								save pres in slidesPath as save as PNG
-							else
-								save pres in (POSIX file slidesPath) as save as JPG
-							end if
-						end ignoring
-					on error e3
-						set saveErr to my addErr(saveErr, e3)
-					end try
-					my waitImages(slidesPath, nSlides)
-				end if
-			end repeat
-			if my imagesWritten(slidesPath) then
-				set outcome to "images " & ((sw as integer) as text) & " " & ((sh as integer) as text) & " | " & saveErr
-			end if
 		end if
 	end tell
-	if outcome is not "" then return outcome
-	if saveErr is "" then error "PowerPoint wrote neither a PDF nor slide pictures"
+	if my pdfWritten(pdfPath) then return "pdf"
+	if saveErr is "" then error "PowerPoint finished but did not write the PDF"
 	error saveErr
 end run
 )AS";
@@ -601,10 +573,8 @@ end run
                        "tccutil reset AppleEvents com.obsproject.obs-studio , reopen OBS and click Allow "
                        "when macOS asks.";
             if (r.err.find("OOS_NOT_VISIBLE") != std::string::npos)
-                return app +
-                       " opened the file but would not let the plugin use it, which usually means Protected "
-                       "View. In " +
-                       app + ", click Enable Editing, then reload the source.";
+                return app + " opened the file but did not let the plugin use it within 2 minutes. If " + app +
+                       " is showing a message, answer it, then reload the source.";
             if (r.err.find("-1743") != std::string::npos || r.err.find("Not authorized") != std::string::npos ||
                 r.err.find("not allowed") != std::string::npos)
                 return "OBS is not allowed to control " + app +
@@ -668,7 +638,6 @@ end run
                                             std::string &last_step)
         {
             ScriptResult r;
-            const std::string prefix = copy_name.substr(0, copy_name.find('.'));  // "oos-<key>-<n>"
             const bool was_running = powerpoint_running();
 
             last_step = "opening";
@@ -695,7 +664,7 @@ end run
             while (std::chrono::steady_clock::now() < deadline) {
                 if (on_tick)
                     on_tick();
-                const ScriptResult f = run_osascript(kPptFindScript, {prefix}, nullptr, 20.0);
+                const ScriptResult f = run_osascript(kPptFindScript, {copy_name}, nullptr, 20.0);
                 if (f.ok && f.out.rfind("found", 0) == 0) {
                     found = true;
                     break;
@@ -705,7 +674,7 @@ end run
                 std::string out = f.out;
                 while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
                     out.pop_back();
-                obs_log(LOG_INFO, "PowerPoint check for '%s': ok=%d timed_out=%d out='%s' err='%s'", prefix.c_str(),
+                obs_log(LOG_INFO, "PowerPoint check for '%s': ok=%d timed_out=%d out='%s' err='%s'", copy_name.c_str(),
                         f.ok ? 1 : 0, f.timed_out ? 1 : 0, out.c_str(), f.err.c_str());
                 if (!f.err.empty())
                     last_err = f.err;
@@ -719,13 +688,13 @@ end run
                 r.err = !answered          ? "OOS_NO_ANSWER"
                         : last_err.empty() ? "OOS_NOT_VISIBLE"
                                            : "OOS_NOT_RESPONDING (" + last_err + ")";
-                run_osascript(kPptCloseScript, {prefix, was_running ? "0" : "1"}, nullptr, 20.0);
+                run_osascript(kPptCloseScript, {copy_name, was_running ? "0" : "1"}, nullptr, 20.0);
                 return r;
             }
 
             last_step = "saving";
             r = run_osascript(kPowerPointScript, args, on_tick);
-            run_osascript(kPptCloseScript, {prefix, was_running ? "0" : "1"}, nullptr, 20.0);
+            run_osascript(kPptCloseScript, {copy_name, was_running ? "0" : "1"}, nullptr, 20.0);
             return r;
         }
 
