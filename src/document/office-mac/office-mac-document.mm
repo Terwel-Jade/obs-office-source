@@ -1,4 +1,5 @@
 #include "document/office-mac/office-mac-document.hpp"
+#include "document/office-mac/image-sequence-mac.hpp"
 #include "document/ooxml-readonly.hpp"
 
 #ifdef HAVE_PDFIUM
@@ -131,18 +132,59 @@ fs::path cache_root()
 	return make_writable_dir(dir) ? dir : fs::path();
 }
 
+// Keeps the newest kCacheKeep exports (PDFs and slide-picture folders).
 void prune_cache(const fs::path &root)
 {
 	std::error_code ec;
-	std::vector<std::pair<fs::file_time_type, fs::path>> pdfs;
+	std::vector<std::pair<fs::file_time_type, fs::path>> entries;
 	for (const auto &e : fs::directory_iterator(root, ec))
-		if (e.path().extension() == ".pdf")
-			pdfs.emplace_back(fs::last_write_time(e.path(), ec), e.path());
-	if (pdfs.size() <= kCacheKeep)
+		if (e.path().extension() == ".pdf" || e.is_directory(ec))
+			entries.emplace_back(fs::last_write_time(e.path(), ec), e.path());
+	if (entries.size() <= kCacheKeep)
 		return;
-	std::sort(pdfs.begin(), pdfs.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-	for (size_t i = kCacheKeep; i < pdfs.size(); ++i)
-		fs::remove(pdfs[i].second, ec);
+	std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+	for (size_t i = kCacheKeep; i < entries.size(); ++i)
+		fs::remove_all(entries[i].second, ec);
+}
+
+// page.txt in a slide-picture folder holds the slide size in points and
+// marks the folder as complete.
+bool read_page_size(const fs::path &folder, double &w, double &h)
+{
+	std::ifstream f(folder / "page.txt");
+	return static_cast<bool>(f >> w >> h) && w > 0 && h > 0;
+}
+
+void write_page_size(const fs::path &folder, double w, double h)
+{
+	std::ofstream f(folder / "page.txt");
+	f << w << " " << h << "\n";
+}
+
+// Everything PowerPoint may have written for slides_base: the folder itself
+// and siblings that start with its name.
+void remove_slide_outputs(const fs::path &slides_base)
+{
+	std::error_code ec;
+	const std::string name = slides_base.filename().u8string();
+	for (const auto &e : fs::directory_iterator(slides_base.parent_path(), ec))
+		if (e.path().filename().u8string().rfind(name, 0) == 0)
+			fs::remove_all(e.path(), ec);
+}
+
+// Parses "images <w> <h> | <errors>" from the PowerPoint script.
+bool parse_images_outcome(const std::string &out, double &w, double &h, std::string &note)
+{
+	if (out.rfind("images ", 0) != 0)
+		return false;
+	w = h = 0;
+	if (sscanf(out.c_str() + 7, "%lf %lf", &w, &h) != 2 || w <= 0 || h <= 0) {
+		w = 960; // 16:9 default if PowerPoint did not report the size
+		h = 540;
+	}
+	const size_t bar = out.find('|');
+	note = bar == std::string::npos ? std::string() : out.substr(bar + 1);
+	return true;
 }
 
 struct ScriptResult {
@@ -199,7 +241,8 @@ ScriptResult run_osascript(const std::string &script, const std::vector<std::str
 }
 
 // Every script gets: 1 source copy (POSIX path), 2 output PDF (POSIX path),
-// 3 password ("" = none), 4 file name of the copy. The app is quit at the
+// 3 password ("" = none), 4 file name of the copy, 5 folder for slide
+// pictures (PowerPoint fallback only). The app is quit at the
 // end only if the script launched it and nothing else is open. Paths are
 // tried as POSIX first, then HFS, because Office dictionaries vary by version.
 const char *kPowerPointScript = R"AS(
@@ -212,15 +255,34 @@ on pdfWritten(p)
 	end try
 end pdfWritten
 
+-- Slide pictures PowerPoint wrote for "save as PNG/JPG". Depending on the
+-- version it writes into the folder we name, or next to it with that name
+-- as prefix, so look for both.
+on imagesWritten(d)
+	try
+		set n to do shell script "find " & quoted form of d & "* -type f \\( -iname '*.png' -o -iname '*.jpg' \\) 2>/dev/null | wc -l"
+		return (n as integer) > 0
+	on error
+		return false
+	end try
+end imagesWritten
+
+on addErr(acc, e)
+	if acc is "" then return e as text
+	return acc & " / " & (e as text)
+end addErr
+
 on run argv
 	set srcPath to item 1 of argv
 	set pdfPath to item 2 of argv
 	set copyName to item 4 of argv
+	set slidesPath to item 5 of argv
 	-- "oos-" + 16 hex digits: unique, and still matches if PowerPoint
 	-- decorates the window name (e.g. "[Read-Only]").
 	set prefix to text 1 thru 20 of copyName
 	set wasRunning to application id "com.microsoft.Powerpoint" is running
 	set saveErr to ""
+	set outcome to ""
 	with timeout of 600 seconds
 		tell application id "com.microsoft.Powerpoint"
 			open (POSIX file srcPath)
@@ -241,19 +303,53 @@ on run argv
 			try
 				save pres in (POSIX file pdfPath) as save as PDF
 			on error e1
-				set saveErr to e1
+				set saveErr to my addErr(saveErr, e1)
 			end try
 			if not (my pdfWritten(pdfPath)) then
 				try
 					save pres in pdfPath as save as PDF
-					set saveErr to ""
 				on error e2
-					if saveErr is "" then
-						set saveErr to e2
-					else
-						set saveErr to saveErr & " / " & e2
-					end if
+					set saveErr to my addErr(saveErr, e2)
 				end try
+			end if
+			if my pdfWritten(pdfPath) then
+				set outcome to "pdf"
+			else
+				-- PDF refused (often a font that may not be embedded):
+				-- save the slides as pictures instead, like Windows does.
+				set sw to 0
+				set sh to 0
+				try
+					set sw to slide width of page setup of pres
+					set sh to slide height of page setup of pres
+				end try
+				repeat with fmt in {"PNG", "JPG"}
+					if not (my imagesWritten(slidesPath)) then
+						try
+							if (fmt as text) is "PNG" then
+								save pres in (POSIX file slidesPath) as save as PNG
+							else
+								save pres in (POSIX file slidesPath) as save as JPG
+							end if
+						on error e3
+							set saveErr to my addErr(saveErr, e3)
+						end try
+					end if
+					if not (my imagesWritten(slidesPath)) then
+						try
+							if (fmt as text) is "PNG" then
+								save pres in slidesPath as save as PNG
+							else
+								save pres in slidesPath as save as JPG
+							end if
+						on error e4
+							set saveErr to my addErr(saveErr, e4)
+						end try
+					end if
+				end repeat
+				if my imagesWritten(slidesPath) then
+					set outcome to "images " & ((sw as integer) as text) & " " & ((sh as integer) as text) & " | " & saveErr
+				end if
 			end if
 			try
 				close pres saving no
@@ -261,8 +357,8 @@ on run argv
 			if not wasRunning and (count of presentations) is 0 then quit
 		end tell
 	end timeout
-	if my pdfWritten(pdfPath) then return "ok"
-	if saveErr is "" then error "PowerPoint finished but did not write the PDF"
+	if outcome is not "" then return outcome
+	if saveErr is "" then error "PowerPoint finished but wrote neither a PDF nor slide pictures"
 	error saveErr
 end run
 )AS";
@@ -439,6 +535,22 @@ OpenResult OfficeMacDocument::open(const std::string &path, const std::string &p
 		}
 		fs::remove(cached_pdf, ec);
 	}
+	const fs::path cached_slides = cache.empty() ? fs::path() : cache / (key + "-slides");
+	if (!cached_slides.empty() && fs::is_directory(cached_slides, ec)) {
+		double w = 0, h = 0;
+		auto files = read_page_size(cached_slides, w, h) ? list_slide_images(cached_slides.u8string())
+								 : std::vector<std::string>();
+		if (!files.empty()) {
+			fs::last_write_time(cached_slides, fs::file_time_type::clock::now(), ec);
+			obs_log(LOG_INFO, "Using cached slide pictures for '%s'", path.c_str());
+			pdf_ = std::make_unique<ImageSequenceMacDocument>(kind_, std::move(files), w, h, std::string(),
+									  false);
+			pdf_->open(path, std::string());
+			r.ok = true;
+			return r;
+		}
+		fs::remove_all(cached_slides, ec); // incomplete or unreadable
+	}
 
 	// Private copy in a folder the sandboxed Office app can use. The app only
 	// ever sees the copy, so the original is never locked or written.
@@ -447,7 +559,9 @@ OpenResult OfficeMacDocument::open(const std::string &path, const std::string &p
 	const std::string copy_name = "oos-" + key + ext;
 	const fs::path copy = work / copy_name;
 	const fs::path pdf = work / ("oos-" + key + ".pdf");
+	const fs::path slides = work / ("oos-" + key + "-slides");
 	fs::remove(pdf, ec);
+	remove_slide_outputs(slides);
 	ec.clear();
 	fs::copy_file(fs::u8path(path), copy, fs::copy_options::overwrite_existing, ec);
 	if (ec) {
@@ -470,11 +584,72 @@ OpenResult OfficeMacDocument::open(const std::string &path, const std::string &p
 	obs_log(LOG_INFO, "Exporting '%s' with Microsoft %s", path.c_str(), app_for_kind(kind_));
 	const auto t0 = std::chrono::steady_clock::now();
 	const ScriptResult sr =
-		run_osascript(script_for(kind_), {copy.u8string(), pdf.u8string(), password, copy_name});
+		run_osascript(script_for(kind_), {copy.u8string(), pdf.u8string(), password, copy_name, slides.u8string()});
 	fs::remove(copy, ec);
+
+	double slide_w = 0, slide_h = 0;
+	std::string pdf_errors;
+	if (sr.ok && !fs::exists(pdf, ec) && parse_images_outcome(sr.out, slide_w, slide_h, pdf_errors)) {
+		// PowerPoint would not make a PDF but saved the slides as pictures.
+		obs_log(LOG_INFO, "PowerPoint could not save a PDF (%s); using slide pictures instead",
+			pdf_errors.c_str());
+		fs::path folder = slides;
+		bool owned = true;
+		if (!cached_slides.empty()) {
+			// Gather whatever PowerPoint wrote (folder or siblings) into the cache.
+			fs::remove_all(cached_slides, ec);
+			fs::create_directories(cached_slides, ec);
+			int n = 0;
+			for (const std::string &f : list_slide_images(work.u8string())) {
+				const fs::path fp = fs::u8path(f);
+				if (fp.u8string().find(slides.filename().u8string()) == std::string::npos)
+					continue;
+				char name[32];
+				snprintf(name, sizeof(name), "Slide%04d", ++n);
+				ec.clear();
+				fs::rename(fp, cached_slides / (name + fp.extension().u8string()), ec);
+				if (ec)
+					fs::copy_file(fp, cached_slides / (name + fp.extension().u8string()),
+						      fs::copy_options::overwrite_existing, ec);
+			}
+			remove_slide_outputs(slides);
+			if (n > 0) {
+				write_page_size(cached_slides, slide_w, slide_h);
+				prune_cache(cache);
+				folder = cached_slides;
+				owned = false;
+			}
+		}
+		std::vector<std::string> files;
+		if (owned) {
+			for (const std::string &f : list_slide_images(work.u8string()))
+				if (f.find(slides.filename().u8string()) != std::string::npos)
+					files.push_back(f);
+		} else {
+			files = list_slide_images(folder.u8string());
+		}
+		if (files.empty()) {
+			remove_slide_outputs(slides);
+			r.error = "PowerPoint saved the slides as pictures, but none could be found";
+			obs_log(LOG_WARNING, "%s", r.error.c_str());
+			return r;
+		}
+		obs_log(LOG_INFO, "Exported %d slide pictures in %lld ms", (int)files.size(),
+			(long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - t0)
+				.count());
+		// Uncached pictures are not in one folder for sure: delete them on close
+		// by owning the slides folder and clearing the siblings later.
+		pdf_ = std::make_unique<ImageSequenceMacDocument>(kind_, std::move(files), slide_w, slide_h,
+								  owned ? slides.u8string() : std::string(), owned);
+		pdf_->open(path, std::string());
+		r.ok = true;
+		return r;
+	}
 
 	if (!sr.ok || !fs::exists(pdf, ec)) {
 		fs::remove(pdf, ec);
+		remove_slide_outputs(slides);
 		if (encrypted || lower(sr.err).find("password") != std::string::npos)
 			r.needs_password = true; // missing or wrong password
 		r.error = friendly_error(kind_, sr);
