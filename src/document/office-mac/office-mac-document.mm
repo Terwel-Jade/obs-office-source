@@ -206,7 +206,8 @@ namespace oos {
         // on any thread and a stuck Office app can't hang OBS.
         // on_tick (optional) runs about twice a second while the script runs.
         ScriptResult run_osascript(const std::string &script, const std::vector<std::string> &args,
-                                   const std::function<void()> &on_tick = nullptr)
+                                   const std::function<void()> &on_tick = nullptr,
+                                   double timeout_seconds = kScriptTimeoutSeconds)
         {
             ScriptResult r;
             @autoreleasepool {
@@ -228,8 +229,7 @@ namespace oos {
                     r.err = "could not run osascript: " + to_std(error.localizedDescription);
                     return r;
                 }
-                const auto deadline =
-                    std::chrono::steady_clock::now() + std::chrono::duration<double>(kScriptTimeoutSeconds);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout_seconds);
                 auto next_tick = std::chrono::steady_clock::now();
                 while (task.running) {
                     if (on_tick && std::chrono::steady_clock::now() >= next_tick) {
@@ -254,6 +254,46 @@ namespace oos {
             }
             return r;
         }
+
+        // PowerPoint is driven in short steps, each its own osascript with its own
+        // time limit. PowerPoint for Mac opens a file asked for by Apple event
+        // but may never answer that event, which stalls everything after it, so
+        // the file is opened through Launch Services (like a double-click) and
+        // the scripts only find, save and close the presentation.
+        // Find: 1 name prefix. Returns "found <slide count>" or "".
+        const char *kPptFindScript = R"AS(
+on run argv
+	set prefix to item 1 of argv
+	tell application id "com.microsoft.Powerpoint"
+		repeat with p in presentations
+			if (name of p as text) contains prefix then return "found " & ((count of slides of p) as text)
+		end repeat
+	end tell
+	return ""
+end run
+)AS";
+
+        // Close: 1 name prefix, 2 "1" = quit PowerPoint if nothing else is open.
+        const char *kPptCloseScript = R"AS(
+on run argv
+	set prefix to item 1 of argv
+	tell application id "com.microsoft.Powerpoint"
+		repeat with p in presentations
+			if (name of p as text) contains prefix then
+				ignoring application responses
+					close p saving no
+				end ignoring
+				exit repeat
+			end if
+		end repeat
+		if item 2 of argv is "1" then
+			delay 1
+			if (count of presentations) is 0 then quit
+		end if
+	end tell
+	return "ok"
+end run
+)AS";
 
         // Every script gets: 1 source copy (POSIX path), 2 output PDF (POSIX path),
         // 3 password ("" = none), 4 file name of the copy, 5 folder for slide
@@ -347,70 +387,49 @@ on addErr(acc, e)
 end addErr
 
 on run argv
-	set srcPath to item 1 of argv
+	-- Save step only: the presentation is already open (see kPptFindScript).
 	set pdfPath to item 2 of argv
 	set copyName to item 4 of argv
 	set slidesPath to item 5 of argv
 	set statusPath to item 6 of argv
-	-- "oos-" + 16 hex digits: unique, and still matches if PowerPoint
-	-- decorates the window name (e.g. "[Read-Only]").
 	set prefix to text 1 thru 20 of copyName
-	set wasRunning to application id "com.microsoft.Powerpoint" is running
 	set saveErr to ""
 	set outcome to ""
-	with timeout of 600 seconds
-		tell application id "com.microsoft.Powerpoint"
-			my status(statusPath, "opening")
-			set pres to missing value
-			-- Opening should answer within seconds. If PowerPoint doesn't, it is
-			-- showing a message and waiting for a click: say so instead of
-			-- waiting for the 10-minute limit.
+	tell application id "com.microsoft.Powerpoint"
+		set pres to missing value
+		repeat with p in presentations
+			if (name of p as text) contains prefix then
+				set pres to contents of p
+				exit repeat
+			end if
+		end repeat
+		if pres is missing value then error "OOS_NOT_VISIBLE"
+		set nSlides to count of slides of pres
+		my status(statusPath, "slides " & (nSlides as text))
+		my status(statusPath, "pdf")
+		try
+			save pres in (POSIX file pdfPath) as save as PDF
+		on error e1
+			set saveErr to my addErr(saveErr, e1)
+		end try
+		if not (my pdfWritten(pdfPath)) then
 			try
-				with timeout of 60 seconds
-					-- PowerPoint for Mac opens the file but often never replies to
-					-- "open", so send it without waiting and look for the window.
-					ignoring application responses
-						open (POSIX file srcPath)
-					end ignoring
-					repeat 240 times
-						try
-							repeat with p in presentations
-								if (name of p as text) contains prefix then
-									set pres to contents of p
-									exit repeat
-								end if
-							end repeat
-						on error number -1712
-							error number -1712
-						end try
-						if pres is not missing value then exit repeat
-						delay 0.25
-					end repeat
-					if pres is not missing value then
-						my status(statusPath, "slides " & ((count of slides of pres) as text))
-					end if
-				end timeout
-			on error errText number errNum
-				if errNum is -1712 then error "OOS_NOT_RESPONDING"
-				error errText number errNum
+				save pres in pdfPath as save as PDF
+			on error e2
+				set saveErr to my addErr(saveErr, e2)
 			end try
-			if pres is missing value then error "OOS_NOT_VISIBLE"
-			-- Pictures first: PowerPoint for Mac renders them locally. Its PDF
-			-- export can go through a Microsoft online service, which hangs
-			-- for minutes or fails with "unknown error" behind office
-			-- firewalls/proxies or when a font may not be embedded.
+		end if
+		if my pdfWritten(pdfPath) then
+			set outcome to "pdf"
+		else
+			-- PDF refused (for example a font that may not be embedded): try
+			-- slide pictures. Sent without waiting; judged by the files.
 			my status(statusPath, "pictures")
 			set sw to 0
 			set sh to 0
 			try
 				set sw to slide width of page setup of pres
 				set sh to slide height of page setup of pres
-			end try
-			-- Saves are sent without waiting for a reply too (PowerPoint for
-			-- Mac may never send one); progress is judged by the files.
-			set nSlides to 0
-			try
-				set nSlides to count of slides of pres
 			end try
 			repeat with attempt in {"png-posix", "png-text", "jpg-posix"}
 				if not (my imagesWritten(slidesPath)) then
@@ -432,35 +451,11 @@ on run argv
 			end repeat
 			if my imagesWritten(slidesPath) then
 				set outcome to "images " & ((sw as integer) as text) & " " & ((sh as integer) as text) & " | " & saveErr
-			else
-				-- Last resort: PDF.
-				my status(statusPath, "pdf")
-				try
-					ignoring application responses
-						save pres in (POSIX file pdfPath) as save as PDF
-					end ignoring
-				on error e1
-					set saveErr to my addErr(saveErr, e1)
-				end try
-				my waitFile(pdfPath)
-				if my pdfWritten(pdfPath) then set outcome to "pdf"
 			end if
-			my status(statusPath, "closing")
-			try
-				ignoring application responses
-					close pres saving no
-				end ignoring
-			end try
-			delay 1
-			try
-				with timeout of 20 seconds
-					if not wasRunning and (count of presentations) is 0 then quit
-				end timeout
-			end try
-		end tell
-	end timeout
+		end if
+	end tell
 	if outcome is not "" then return outcome
-	if saveErr is "" then error "PowerPoint finished but wrote neither a PDF nor slide pictures"
+	if saveErr is "" then error "PowerPoint wrote neither a PDF nor slide pictures"
 	error saveErr
 end run
 )AS";
@@ -591,6 +586,102 @@ end run
                 return app + (r.ok ? " finished but did not write the exported PDF."
                                    : " stopped without saying why (it may have been closed or asked a question).");
             return app + " could not export the file: " + r.err;
+        }
+
+    }  // namespace
+
+    namespace {
+
+        bool powerpoint_running()
+        {
+            @autoreleasepool {
+                return
+                    [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.microsoft.Powerpoint"].count >
+                    0;
+            }
+        }
+
+        // Opens a file in PowerPoint through Launch Services, in the background,
+        // exactly like double-clicking it.
+        bool launch_open_in_powerpoint(const fs::path &file, std::string &error)
+        {
+            @autoreleasepool {
+                NSTask *task = [[NSTask alloc] init];
+                task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+                task.arguments = @[
+                    @"-g", @"-b", @"com.microsoft.Powerpoint", [NSString stringWithUTF8String:file.u8string().c_str()]
+                ];
+                NSError *err = nil;
+                if (![task launchAndReturnError:&err]) {
+                    error = "could not run /usr/bin/open: " + to_std(err.localizedDescription);
+                    return false;
+                }
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                while (task.running && std::chrono::steady_clock::now() < deadline)
+                    [NSThread sleepForTimeInterval:0.05];
+                if (task.running) {
+                    [task terminate];
+                    error = "macOS did not hand the file to PowerPoint within 30 seconds";
+                    return false;
+                }
+                if (task.terminationStatus != 0) {
+                    error = "macOS could not open the file in PowerPoint (open exited with " +
+                            std::to_string(task.terminationStatus) + ")";
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        // PowerPoint in steps: open (Launch Services) -> wait until scripting sees the
+        // presentation -> save (PDF, or pictures) -> close. Each step has its own
+        // time limit, and last_step names the step that was running.
+        ScriptResult export_with_powerpoint(const fs::path &copy, const std::string &copy_name,
+                                            const std::vector<std::string> &args, const std::function<void()> &on_tick,
+                                            std::string &last_step)
+        {
+            ScriptResult r;
+            const std::string prefix = copy_name.substr(0, 20);  // "oos-" + 16 hex digits
+            const bool was_running = powerpoint_running();
+
+            last_step = "opening";
+            std::string open_error;
+            if (!launch_open_in_powerpoint(copy, open_error)) {
+                r.err = open_error;
+                return r;
+            }
+
+            // Wait for the presentation to show up to scripting (PowerPoint may need
+            // to start first). Each check is a short osascript of its own.
+            bool found = false;
+            std::string last_err;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (on_tick)
+                    on_tick();
+                const ScriptResult f = run_osascript(kPptFindScript, {prefix}, nullptr, 20.0);
+                if (f.ok && f.out.rfind("found", 0) == 0) {
+                    found = true;
+                    break;
+                }
+                if (!f.err.empty())
+                    last_err = f.err;
+                if (f.err.find("-1743") != std::string::npos || f.err.find("Not authorized") != std::string::npos) {
+                    r.err = f.err;  // no Automation permission: retrying won't help
+                    return r;
+                }
+                [NSThread sleepForTimeInterval:0.5];
+            }
+            if (!found) {
+                r.err = last_err.empty() ? "OOS_NOT_VISIBLE" : "OOS_NOT_RESPONDING (" + last_err + ")";
+                run_osascript(kPptCloseScript, {prefix, was_running ? "0" : "1"}, nullptr, 20.0);
+                return r;
+            }
+
+            last_step = "saving";
+            r = run_osascript(kPowerPointScript, args, on_tick);
+            run_osascript(kPptCloseScript, {prefix, was_running ? "0" : "1"}, nullptr, 20.0);
+            return r;
         }
 
     }  // namespace
@@ -736,11 +827,16 @@ end run
                 else
                     report(localized("Progress.ExportPictures"), -1);
             }
-            last_phase = phase;
+            if (!phase.empty())
+                last_phase = phase;
         };
-        const ScriptResult sr = run_osascript(
-            script_for(kind_),
-            {copy.u8string(), pdf.u8string(), password, copy_name, slides.u8string(), status_file.u8string()}, on_tick);
+        const std::vector<std::string> script_args = {copy.u8string(), pdf.u8string(),    password,
+                                                      copy_name,       slides.u8string(), status_file.u8string()};
+        ScriptResult sr;
+        if (kind_ == DocKind::Presentation)
+            sr = export_with_powerpoint(copy, copy_name, script_args, on_tick, last_phase);
+        else
+            sr = run_osascript(script_for(kind_), script_args, on_tick);
         on_tick();  // pick up the last step the script reached
         fs::remove(copy, ec);
         fs::remove(status_file, ec);
@@ -816,6 +912,7 @@ end run
                 r.needs_password = true;  // missing or wrong password
             r.error = friendly_error(kind_, sr);
             const std::string step = last_phase == "opening"    ? "opening the file"
+                                     : last_phase == "saving"   ? "saving"
                                      : last_phase == "pictures" ? "saving the slides as pictures"
                                      : last_phase == "pdf"      ? "saving a PDF"
                                                                 : last_phase;
