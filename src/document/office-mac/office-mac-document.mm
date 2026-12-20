@@ -309,22 +309,36 @@ on run argv
 	with timeout of 600 seconds
 		tell application id "com.microsoft.Powerpoint"
 			my status(statusPath, "opening")
-			open (POSIX file srcPath)
 			set pres to missing value
-			repeat 120 times
-				try
-					repeat with p in presentations
-						if (name of p as text) contains prefix then
-							set pres to contents of p
-							exit repeat
-						end if
+			-- Opening should answer within seconds. If PowerPoint doesn't, it is
+			-- showing a message and waiting for a click: say so instead of
+			-- waiting for the 10-minute limit.
+			try
+				with timeout of 60 seconds
+					open (POSIX file srcPath)
+					repeat 120 times
+						try
+							repeat with p in presentations
+								if (name of p as text) contains prefix then
+									set pres to contents of p
+									exit repeat
+								end if
+							end repeat
+						on error number -1712
+							error number -1712
+						end try
+						if pres is not missing value then exit repeat
+						delay 0.25
 					end repeat
-				end try
-				if pres is not missing value then exit repeat
-				delay 0.25
-			end repeat
-			if pres is missing value then error "PowerPoint opened the file but scripting can't see it (Protected View?)"
-			my status(statusPath, "slides " & ((count of slides of pres) as text))
+					if pres is not missing value then
+						my status(statusPath, "slides " & ((count of slides of pres) as text))
+					end if
+				end timeout
+			on error errText number errNum
+				if errNum is -1712 then error "OOS_NOT_RESPONDING"
+				error errText number errNum
+			end try
+			if pres is missing value then error "OOS_NOT_VISIBLE"
 			-- Pictures first: PowerPoint for Mac renders them locally. Its PDF
 			-- export can go through a Microsoft online service, which hangs
 			-- for minutes or fails with "unknown error" behind office
@@ -499,6 +513,17 @@ end run
             if (r.timed_out)
                 return app + " did not finish within " + std::to_string((int) (kScriptTimeoutSeconds / 60)) +
                        " minutes.";
+            if (r.err.find("OOS_NOT_RESPONDING") != std::string::npos)
+                return app +
+                       " opened the file but stopped responding. It is probably showing a message or "
+                       "dialog (for example Protected View, Enable Editing or a file-access prompt). Switch "
+                       "to " +
+                       app + ", answer it, then reload the source.";
+            if (r.err.find("OOS_NOT_VISIBLE") != std::string::npos)
+                return app +
+                       " opened the file but would not let the plugin use it, which usually means Protected "
+                       "View. In " +
+                       app + ", click Enable Editing, then reload the source.";
             if (r.err.find("-1743") != std::string::npos || r.err.find("Not authorized") != std::string::npos ||
                 r.err.find("not allowed") != std::string::npos)
                 return "OBS is not allowed to control " + app +
