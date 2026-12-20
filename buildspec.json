@@ -51,7 +51,7 @@
     },
     "name": "obs-office-source",
     "displayName": "Office & PDF Source for OBS",
-    "version": "0.2.9",
+    "version": "0.2.10",
     "author": "INC Slides",
     "website": "https://example.com",
     "email": "dev@example.com"

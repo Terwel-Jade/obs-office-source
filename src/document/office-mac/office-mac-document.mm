@@ -264,12 +264,15 @@ namespace oos {
         const char *kPptFindScript = R"AS(
 on run argv
 	set prefix to item 1 of argv
+	set seen to ""
 	tell application id "com.microsoft.Powerpoint"
 		repeat with p in presentations
-			if (name of p as text) contains prefix then return "found " & ((count of slides of p) as text)
+			set n to (name of p as text)
+			if n contains prefix then return "found " & ((count of slides of p) as text)
+			set seen to seen & "[" & n & "]"
 		end repeat
+		return "notfound " & ((count of presentations) as text) & " " & seen
 	end tell
-	return ""
 end run
 )AS";
 
@@ -651,6 +654,8 @@ end run
 
             last_step = "opening";
             std::string open_error;
+            obs_log(LOG_INFO, "Opening '%s' in PowerPoint (PowerPoint %s running)", copy.u8string().c_str(),
+                    was_running ? "already" : "not");
             if (!launch_open_in_powerpoint(copy, open_error)) {
                 r.err = open_error;
                 return r;
@@ -672,8 +677,11 @@ end run
                 }
                 if (!f.timed_out)
                     answered = true;
-                else
-                    obs_log(LOG_WARNING, "PowerPoint did not answer the plugin within 20 s");
+                std::string out = f.out;
+                while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
+                    out.pop_back();
+                obs_log(LOG_INFO, "PowerPoint check for '%s': ok=%d timed_out=%d out='%s' err='%s'", prefix.c_str(),
+                        f.ok ? 1 : 0, f.timed_out ? 1 : 0, out.c_str(), f.err.c_str());
                 if (!f.err.empty())
                     last_err = f.err;
                 if (f.err.find("-1743") != std::string::npos || f.err.find("Not authorized") != std::string::npos) {
