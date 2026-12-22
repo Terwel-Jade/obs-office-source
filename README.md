@@ -1,151 +1,165 @@
 # Office & PDF Source for OBS
 
-A native OBS Studio source that shows PowerPoint (.pptx), Word (.docx), Excel
-(.xlsx) and PDF files in a scene, rendered offscreen into a texture (never
-window capture), with hotkeys, a control dock and plugin-side transitions.
+Show PowerPoint, Word, Excel and PDF files directly in an OBS Studio scene, and
+control them without leaving OBS. No window capture, and no slideshow window to
+keep open on screen.
 
-Windows and macOS only. Office files are rendered by the installed Microsoft
-Office apps (COM on Windows, Apple events on macOS). PDFs use a bundled PDFium.
+![A PowerPoint deck in an OBS scene, with the Document Control dock on the right](docs/images/obs-overview.png)
 
-## Status: Office + PDF rendering on Windows and Mac
+**[Download the latest release](https://github.com/Terwel-Jade/obs-office-source/releases/latest)**
+for Windows or macOS · [What's new](CHANGELOG.md)
 
-What works in this build:
+## What it does
 
-- **PowerPoint, Word and Excel files render for real on Windows.** The
-  installed Office app opens a private temp copy of the file read-only,
-  hidden, with macros disabled, and exports a PDF to `%TEMP%\obs-office-source`.
-  PDFium then draws those pages. The original file is never opened for
-  writing, and a PowerPoint the user already has open is never closed.
-- **PDF files** render through the bundled PDFium (downloaded and checked by
-  SHA-256 during configure, shipped as `pdfium.dll` next to the plugin).
-- The **Office / PDF Document** source: file picker, width/height, render
-  mode, sizing (fit/stretch/full/fill), transition (cut/fade/fade-to-black)
-  with duration in ms, "apply to all slides", previous/next/reload.
-- Hotkeys per source: next, previous, first, last (Settings > Hotkeys).
-- **Document Control** dock (Docks menu) with current + next previews and
-  navigation, working even when the source is not on Program/Preview.
-- Popup when the needed Office app is not installed.
-- Auto-reload when the file changes on disk (debounced).
+- **Slides as a normal OBS source.** Resize it, crop it and layer it like any other source.
+- **A control dock** with the current and next slide side by side.
+- **Slide transitions**: cut, fade or fade to black, for the whole deck or slide by slide.
+- **Scrolling documents.** PDF, Word and Excel files scroll and zoom like a PDF viewer.
+- **Embedded video and audio** in `.pptx` files, with their own Audio Mixer channel.
+- **Text overlays** that you can add live, without editing the file.
+- **Hotkeys** for moving, scrolling, zooming, media and overlays.
+- **Automatic reload** when you save the file in Office.
 
-- **Scroll mode** (default for PDF/Word/Excel via "Auto"): pages stacked like a
-  browser PDF viewer, smooth scrolling, zoom 25-400%. Scroll with the mouse
-  wheel or arrow/Page/Home/End keys in OBS's Interact window (right-click the
-  source > Interact), the dock's scroll and zoom buttons or the mouse wheel
-  over the dock preview, or the Scroll/Zoom hotkeys.
-- **Export cache**: Office exports are kept in
-  `%LOCALAPPDATA%\obs-office-source\cache` (newest 30) and reused until the
-  file changes, so reopening is instant. Files opened with a password are
-  never cached.
+Your original files are never changed. Office opens a private copy instead.
 
-- **Embedded media** (.pptx, paged mode): videos and sounds inserted in the
-  deck are extracted (miniz) and played by OBS's own media source, drawn at
-  the shape's place on the slide. Sound comes out on the source's own Audio Mixer channel (volume, mute, monitoring); one media item per slide carries sound at a time.
-  Media starts when its slide appears (turn off "Play embedded video/audio" to
-  start it yourself) and stops when you leave the slide. Play/Pause and
-  Restart are in the dock and as hotkeys.
-- **Per-slide transitions**: the dock's "Into this slide" row sets Cut/Fade/
-  Fade to black and the duration for the current slide; "Default" follows the
-  source setting. Stored in the OBS source settings, never in the file.
+## What you need
 
-- **Password-protected files**: OBS asks for the file's own password (masked)
-  and opens it with standard Office/PDFium decryption. The password stays in
-  memory only (for auto-reload) and is never saved. No cracking or bypass.
-- **Instant reload**: on Windows the file's folder is watched with native
-  change notifications, so a save in Office reloads the source within about a
-  second. Network folders that can't be watched fall back to a quick check.
-- **Text overlays** (dock > Text overlays...): light text boxes drawn over
-  the document, with font, size, bold/italic/underline, text colour, optional
-  background box, position, and "all pages" or one page. Saved with the scene
-  collection only, never in the file. "Hide overlays" in the dock or the
-  Show/hide hotkey toggles them live.
+| | |
+|---|---|
+| OBS Studio | 30.0 or newer |
+| System | Windows (64-bit) or macOS |
+| PowerPoint, Word and Excel files | Microsoft 365 or Office 2021, installed on the same computer |
+| PDF files | Nothing extra |
 
-- **All slides window** (dock > All slides...): a separate window with
-  numbered thumbnails of every slide/page, like a slide sorter. Click to
-  select, double-click or Enter to go there; the slide on air is highlighted.
+## Install
 
-- **macOS** (first build, not yet tested on a Mac): Office files are exported
-  by the installed PowerPoint/Word/Excel for Mac through Apple events and
-  rendered with the bundled PDFium (libpdfium.dylib inside the .plugin).
-  The app works on a private copy in the shared Office folder
-  (~/Library/Group Containers/UBF8T346G9.Office/obs-office-source), so the
-  original is never touched. The first time, macOS asks to let OBS control
-  each Office app (System Settings > Privacy & Security > Automation); if
-  that permission is refused, the source shows how to turn it back on.
-  The Office app may briefly show the document while it exports. Exports are
-  cached in ~/Library/Caches/obs-office-source. Password-protected Word and
-  Excel files work; PowerPoint for Mac can't take a password from automation,
-  so use an unprotected copy of a protected deck. Exports with fonts that
-  can't be embedded have no picture fallback on Mac yet.
+Close OBS, then download the file for your system from the
+[latest release](https://github.com/Terwel-Jade/obs-office-source/releases/latest):
 
-Not yet: media in legacy .ppt files.
+- **Windows:** run the file ending in `windows-x64-Installer.exe`.
+- **macOS:** open the file ending in `macos-universal.pkg`. The package is
+  unsigned, so macOS asks you to allow it in **System Settings > Privacy &
+  Security**. The first time you load an Office file, also allow OBS to control
+  the Office app.
 
-Password-protected files: the plugin asks for **your own** password and
-opens the file with standard decryption. It never uses password-cracking or
-bypass services. Files are never written to.
+## Quick start
 
-## Building on Windows
+**1. Add the source.** In the Sources panel, click **+** and choose
+**Office / PDF Document**. Pick your file next to **Document**.
 
-Needs Visual Studio 2022 or 2026 (Desktop development with C++, Windows SDK
-10.0.22621), CMake 3.28+ and Git. Check with:
+<img src="docs/images/source-properties.png" width="560" alt="Source properties with the document, size, render mode and sizing settings">
+
+**2. Wait for the first load.** Office converts the file once, which can take a
+minute. After that, the file opens from a cache until you change it.
+
+<img src="docs/images/loading-window.png" width="340" alt="Loading window showing Microsoft Word converting a file">
+
+**3. Open the dock.** Choose **Docks > Document Control**, then use
+**Previous** and **Next** to present.
+
+To try it without your own files, use the samples in [`docs/demo`](docs/demo).
+
+## The Document Control dock
+
+<img src="docs/images/control-dock.png" width="361" alt="Document Control dock with current and next slide previews and navigation buttons">
+
+| Control | What it does |
+|---|---|
+| Drop-down at the top | Chooses which document you are controlling |
+| **\|<** and **>\|** | Go to the first or last slide |
+| **Previous** / **Next** | Move one slide. The mouse wheel over the preview does the same |
+| **Into this slide** | Sets the transition and its length for the current slide |
+| **All slides...** | Opens thumbnails of the whole deck |
+| **Text overlays...** | Adds text on top of the document |
+| **Hide overlays** | Hides or shows all overlays at once |
+
+Buttons for scrolling and zooming, or for playing media, appear when the
+document has something to scroll or play. The dock works even when the source is
+not in the scene you are showing.
+
+### Jump to any slide
+
+**All slides...** shows every slide, with an orange frame around the current one.
+Double-click a slide to go to it.
+
+![All slides window with six thumbnails and the current slide framed in orange](docs/images/all-slides.png)
+
+### Add text on the fly
+
+Overlays appear on one page or on all of them. They are saved with your scene
+collection, never in the document.
+
+<img src="docs/images/text-overlays.png" width="600" alt="Text overlays window with text, font, size, colour and position settings">
+
+## Scrolling documents
+
+PDF, Word and Excel files open as one long page. Scroll with the dock buttons,
+the mouse wheel over the dock preview, or hotkeys. You can also right-click the
+source, choose **Interact**, and use the mouse wheel or arrow keys.
+
+![A Word document scrolled in OBS, with scroll and zoom buttons in the dock](docs/images/scroll-mode.png)
+
+To show one page at a time instead, set **Render mode** to **Paged** in the
+source properties.
+
+## Hotkeys
+
+Set these in **Settings > Hotkeys**. Each source has its own set:
+
+- Next, previous, first and last slide or page
+- Scroll up and down, zoom in and out
+- Play/pause and restart slide media
+- Show or hide text overlays
+
+## Good to know
+
+- **Animations are not played.** Each slide is shown as a finished picture.
+- **Video and audio** work in `.pptx` files, not in the older `.ppt` format. To
+  hear them on your own speakers, open **Advanced Audio Properties** and set
+  Audio Monitoring to **Monitor and Output**.
+- **Password-protected files** ask for the file's password. It is kept in memory
+  only and never saved. PowerPoint for Mac can't open these from OBS, so use an
+  unprotected copy there.
+- **Cached conversions** stay on your computer, in
+  `%LOCALAPPDATA%\obs-office-source\cache` on Windows and
+  `~/Library/Caches/obs-office-source` on macOS. Password-protected files are
+  not cached.
+
+Found a problem? [Open an issue](https://github.com/Terwel-Jade/obs-office-source/issues)
+and include your OBS log (**Help > Log Files**).
+
+## Build from source
+
+The first configure downloads OBS sources and dependencies (several hundred MB).
+
+**Windows** needs Visual Studio 2022 or 2026 with Desktop development with C++,
+CMake 3.28+ and Git. In a Developer PowerShell for VS:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\check-toolchain.ps1
-```
-
-Then, from this folder in a **Developer PowerShell for VS** (so cmake is on PATH):
-
-```powershell
-# Visual Studio 2026 (v18):
-cmake --preset windows-x64-vs2026
-cmake --build --preset windows-x64-vs2026
-
-# Visual Studio 2022 (v17), also what CI uses:
+# Visual Studio 2022
 cmake --preset windows-x64
 cmake --build --preset windows-x64
+
+# Visual Studio 2026
+cmake --preset windows-x64-vs2026
+cmake --build --preset windows-x64-vs2026
 ```
 
-The first configure downloads the OBS sources and prebuilt dependencies
-listed in `buildspec.json` (several hundred MB) and builds libobs, so it takes
-a while. The plugin ends up in `build_x64\RelWithDebInfo\obs-office-source.dll`.
+Run `scripts\check-toolchain.ps1` to check your setup. To test the build, copy
+`obs-office-source.dll` and `pdfium.dll` from `build_x64\RelWithDebInfo` to
+`C:\ProgramData\obs-studio\plugins\obs-office-source\bin\64bit`, and the contents
+of `data` to `C:\ProgramData\obs-studio\plugins\obs-office-source\data`.
 
-To test, copy into your OBS install (or use `cmake --install build_x64 --prefix <dir>`):
-
-```
-C:\ProgramData\obs-studio\plugins\obs-office-source\bin\64bit\obs-office-source.dll  (+ pdfium.dll)
-C:\ProgramData\obs-studio\plugins\obs-office-source\data\  (contents of .\data)
-```
-
-## Building on macOS
-
-Needs Xcode 15+ and CMake 3.28+:
+**macOS** needs Xcode 15+ and CMake 3.28+:
 
 ```sh
 cmake --preset macos
 cmake --build --preset macos
 ```
 
-The GitHub Actions workflows in `ci/github` (rename to `.github`, see
-`ci/README.md`) build both platforms when the
-project is pushed to GitHub, which is the easiest way to get a macOS build
-from a Windows machine.
+GitHub Actions builds both platforms on every push to `main`.
 
-## Supported versions
+## License
 
-Built against OBS Studio 31.1 (see `buildspec.json`). The dock uses
-`obs_frontend_add_dock_by_id`, so OBS 30.0 or newer is required. Office 2021
-or Microsoft 365 is expected for the Office backends.
-
-## Layout
-
-```
-src/plugin-main.cpp            module entry, dock creation
-src/office-source.*            the OBS source (threads, textures, transitions)
-src/document/                  backends: placeholder, office-win (COM), office-mac, pdf (PDFium)
-src/render/                    sizing/layout and transition maths
-src/ui/                        control dock, popups
-src/util/file-watcher.*        debounced auto-reload
-data/                          locale strings and the page-fade shader
-cmake/, ci/github/              from the official obs-plugintemplate
-```
-
-License: GPL-2.0-or-later (see LICENSE). PDFium is BSD-licensed.
+GPL-2.0-or-later, see [LICENSE](LICENSE). PDFium, which draws the pages, is
+BSD-licensed.
