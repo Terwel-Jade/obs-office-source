@@ -7,7 +7,7 @@ window capture), with hotkeys, a control dock and plugin-side transitions.
 Windows and macOS only. Office files are rendered by the installed Microsoft
 Office apps (COM on Windows, Apple events on macOS). PDFs use a bundled PDFium.
 
-## Status: Office + PDF rendering on Windows (phase P2)
+## Status: Office + PDF rendering on Windows and Mac
 
 What works in this build:
 
@@ -78,17 +78,6 @@ What works in this build:
   can't be embedded have no picture fallback on Mac yet.
 
 Not yet: media in legacy .ppt files.
-
-## Roadmap
-
-| Phase | Scope |
-|---|---|
-| P0 | Scaffold, source type, render pipeline, dock (done) |
-| P1 | PDF via PDFium, paged + browser-like scroll and zoom (done) |
-| P2 | Windows Office backend via COM + PDF export, picture fallback, cache (done) |
-| P3 | Embedded video/audio with its own mixer channel, per-slide transitions in the dock (done) |
-| P4 | Native file watchers, light text/format overlays, own-password prompt, All slides window (done) |
-| P5 | macOS Office backend (Apple events) + bundled PDFium; built by GitHub Actions (in progress) |
 
 Password-protected files: the plugin asks for **your own** password and
 opens the file with standard decryption. It never uses password-cracking or
